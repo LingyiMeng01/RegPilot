@@ -1,0 +1,34 @@
+.env
+venv/
+.venv/
+__pycache__/
+*.pyc
+.idea/
+
+# setuptools 构建产物
+regpilot.egg-info/
+build/
+dist/
+
+# 测试/覆盖率产物
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 杂散日志
+*.log
+
+# 判分审计原始记录：未经筛选，含检索内容片段，体量会持续增长，
+# 不适合入库——真正要长期保留的是经过人工确认的 eval/labeled_cases.jsonl
+audit/
+
+# 每次运行的独立产出目录（report.md / run.log / state_snapshot.json / metrics.json），
+# 属于运行时产物，不是数据资产，不入库
+runs/
+
+# 跨run统计分析用的指标快照，随每次运行自动生成，数量会持续增长；
+# 长期趋势由 aggregate_metrics.py 汇总后单独讨论要不要保存汇总结果，
+# 原始逐run文件不适合入库
+metrics/
+
+技术文档/

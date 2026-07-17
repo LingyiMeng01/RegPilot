@@ -1,0 +1,129 @@
+# tests/fixtures/markets_test.yaml
+#
+# 测试专用最小化市场配置，仅供 test_regression.py 里 node_plan/node_retrieve
+# 相关测试类使用（通过 monkeypatch config_loader.CONFIG_PATH 指向本文件）。
+#
+# 不与生产 markets.yaml 共用，原因：本文件断言的是"给定特定边界场景，业务规则
+# 判断是否正确"，如果直接用生产配置，断言会绑定当前市场/法规的具体数据，
+# 生产配置未来变化可能悄悄改变测试实际覆盖的场景，而不是被测规则本身改变。
+#
+# 每条法规的命名和字段都是为了触发特定判断分支而设计，字段本身无实际业务含义，
+# 修改前请对照 test_regression.py 里引用它的测试用例，避免连带改坏断言。
+
+CROSS_MARKET:
+  official_sources:
+    - domain: iec.ch
+      name: "IEC（测试）"
+      tier: S
+  recognized_third_party:
+    - domain: tuv.com
+      name: "TÜV（测试）"
+  known_url_anchors:
+    UN_TEST_STD:
+      url: "https://unece.org/test-std-3843"
+      title: "UN Test Standard 3843（人工核实锚点）"
+      note: "人工核实锚点，用于测试跨市场标准的轨道A锚点命中路径"
+      verified_date: "2026-06-01"
+  universal_requirements:
+    - id: UN_TEST_STD
+      name: "UN Test Standard 3843"
+      search_query: "UN Test Standard 3843 transport requirement"
+      document_type: purchasable_standard
+      catalog_query: "UN Test Standard 3843 official catalog page"
+      category: "运输底层要求"
+
+# ── PRODUCT_KEYWORDS / SEARCH_CONFIG / RECENCY_MODEL_OVERRIDES ──
+# 三个顶层特殊key，用于测试 _NON_MARKET_TOP_LEVEL_KEYS 排除逻辑：
+# 它们的 value 都是 dict，若排除逻辑遗漏任何一个，都会被后续遍历函数
+# 误当成"市场"处理（历史上 PRODUCT_KEYWORDS 就是这类遗漏的真实案例）。
+PRODUCT_KEYWORDS:
+  test_category:
+    - "test keyword"
+
+SEARCH_CONFIG:
+  max_results:
+    keyword_specific: 3
+    seed_generic: 3
+    cross_market: 3
+
+RECENCY_MODEL_OVERRIDES:
+  versioned: {}
+  static: []
+
+# ── TESTMARKET_A：主力测试市场，覆盖方向C覆盖判断 + 双轨检索的全部边界场景 ──
+TESTMARKET_A:
+  tier: 1
+  seed_queries:
+    - "TestMarket A power bank regulation official"
+  official_sources:
+    - domain: gov.testa
+      name: "TestA 监管机构"
+      tier: S
+  regulations:
+    # 场景1：有编号、无缩写词 —— 覆盖判断应只认编号命中
+    - id: REG_NUM_ONLY
+      name: "TestMarket Regulation 2024/1234"
+      name_zh: "测试法规-纯编号"
+      category: "强制认证"
+      search_query: "TestMarket Regulation 2024/1234 official text"
+
+    # 场景2：有缩写词、无编号 —— 覆盖判断退回缩写词匹配
+    - id: REG_ACRONYM_ONLY
+      name: "TestMarket ABCD Directive"
+      name_zh: "测试法规-纯缩写词"
+      category: "合规义务"
+      search_query: "TestMarket ABCD Directive official text"
+
+    # 场景3a/3b：两条法规共享同一缩写词 XYZW —— 该token应被排除出覆盖判断，
+    # 不能因为 seed 里恰好出现 XYZW 就判定两条法规都"已覆盖"
+    - id: REG_SHARED_TOKEN_1
+      name: "TestMarket XYZW Rule One"
+      name_zh: "测试法规-共享token甲"
+      category: "运输底层要求"
+      search_query: "TestMarket XYZW Rule One official text"
+    - id: REG_SHARED_TOKEN_2
+      name: "TestMarket XYZW Rule Two"
+      name_zh: "测试法规-共享token乙"
+      category: "运输底层要求"
+      search_query: "TestMarket XYZW Rule Two official text"
+
+    # 场景4：市场专属付费标准，无人工锚点 —— 测试轨道A的catalog_query窄查询兜底
+    - id: REG_PURCHASABLE_NO_ANCHOR
+      name: "TestMarket Paid Standard 9999"
+      name_zh: "测试法规-付费标准无锚点"
+      category: "强制认证"
+      search_query: "TestMarket Paid Standard 9999 official text"
+      document_type: purchasable_standard
+      catalog_query: "TestMarket Paid Standard 9999 catalog page"
+
+    # 场景5：市场专属付费标准，有人工锚点 —— 测试轨道A锚点优先分支
+    - id: REG_PURCHASABLE_WITH_ANCHOR
+      name: "TestMarket Anchored Standard 8888"
+      name_zh: "测试法规-付费标准有锚点"
+      category: "强制认证"
+      search_query: "TestMarket Anchored Standard 8888 official text"
+      document_type: purchasable_standard
+      catalog_query: "TestMarket Anchored Standard 8888 catalog page"
+      known_url_anchors:
+        url: "https://gov.testa/anchored-standard-8888"
+        title: "Anchored Standard 8888 official page"
+        note: "人工核实锚点，用于测试市场专属法规的轨道A锚点命中路径"
+        verified_date: "2026-06-01"
+
+# ── TESTMARKET_B：专测"专项词已被seed覆盖，应跳过"场景 ──
+TESTMARKET_B:
+  tier: 3
+  risk_note: "监管信息更新滞后，建议人工复核（测试用途）"
+  seed_queries:
+    # 故意把编号 5566 写进 seed，验证覆盖判断命中编号后正确跳过专项词
+    - "TestMarket B smartwatch regulation official 5566"
+  official_sources:
+    - domain: gov.testb
+      name: "TestB 监管机构"
+      tier: S
+  regulations:
+    - id: REG_COVERED_BY_SEED
+      name: "TestMarket B Regulation 5566"
+      name_zh: "测试法规-已被seed覆盖"
+      category: "强制认证"
+      search_query: "TestMarket B Regulation 5566 official text"

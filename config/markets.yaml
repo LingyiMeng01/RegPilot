@@ -1,0 +1,908 @@
+# RegPilot - Markets Configuration
+# 覆盖市场：EU / US / UK / JP / KR / AU / SA / IN / TH / BR
+# 所有节点只读此文件，不得在代码中硬编码市场信息
+#
+# ══════════════════════════════════════════════════════════════════════
+# Schema 权威定义（本文件唯一的字段全集说明，散落在各市场里的行内注释
+# 是"举例"而非"定义"——新增市场/字段时以本节为准，不需要逐个市场翻找
+# 第一次出现的注释）。
+#
+# 变更纪律：新增字段先在本节登记，再落地到具体市场条目；只在部分市场
+# 用到的可选字段也要在本节写明"哪些市场适用/默认行为"，避免只有
+# 代码读者（config_loader.py）知道、YAML读者不知道的信息不对称。
+# ══════════════════════════════════════════════════════════════════════
+#
+# ── 顶层结构 ──
+#   <MARKET_CODE>:            # 市场级条目，key 为大写市场代码（EU/US/UK/JP/KR/AU/SA/IN/TH/BR）
+#   CROSS_MARKET:             # 跨市场底层标准与共享名单，非某一国专属
+#   SEARCH_CONFIG:            # 检索条数配置（三档：keyword_specific/seed_generic/cross_market）
+#   RECENCY_MODEL_OVERRIDES:  # 时效评分模型例外表（versioned/static，默认living不需登记）
+#   PRODUCT_KEYWORDS:         # 品类关键词表（标题前置粗筛用，按品类而非市场维护）
+#
+# ── 市场级字段（<MARKET_CODE> 下）──
+#   tier                必填  int，1/2/3。对应 config_loader.get_market_tier_groups()
+#   official_sources    必填  list[dict]，见下方"official_sources 条目字段"
+#   regulations         必填  list[dict]，见下方"regulation 条目字段"
+#   seed_queries        必填  list[str]，市场级通用检索词，与各法规 search_query 在
+#                             node_plan 阶段合并；get_seed_queries() 读取
+#   universal_requirements  可选  list[dict]，市场专属的"基础要求"类条目（如无线电频谱），
+#                             字段结构同 regulation 条目；仅少数市场使用，不同于
+#                             CROSS_MARKET.universal_requirements（后者是全球通用）
+#   language            必填  str，ISO语言码（EN/JA/KO/AR/PT/TH），供 node_retrieve
+#                             判断 content_language 及是否触发 needs_human_review
+#   language_note       可选  str，非英语市场的处理策略说明（如"仅提取元数据不做全文翻译"）
+#   risk_note           可选  str，仅 Tier3 市场使用，供 config_loader.get_market_tier_groups()
+#                             的 tier3_warning 展示；node_report 直接引用
+#
+# ── official_sources 条目字段 ──
+#   name        必填  str，机构中文展示名
+#   url         必填  str，机构官网首页
+#   domain      必填  str，用于 Tavily include_domains 白名单匹配，也是
+#                     get_official_domain_map()/get_authority_level_map() 的查表key
+#   tier        可选  str，S/A（缺省按市场级=S处理，见 get_authority_level_map() 说明；
+#                     CROSS_MARKET.official_sources 显式区分 S/A）
+#
+# ── regulation 条目字段（regulations[] / universal_requirements[] 通用）──
+#   id                  强烈建议填  str，全局唯一法规身份ID（如 EU_2023_1542）。
+#                       缺失不会报错，但 node_plan/node_identify 的
+#                       search_query→regulation_id 映射链路会静默失效
+#                       （见 config_loader.get_regulation_dicts() 字段规则说明）
+#   name                必填  str，法规官方名称（英文/官方语言原文）
+#   name_zh             可选  str，中文展示名；非英语市场法规建议填写，
+#                       供 LLM 识别（get_regulation_names() 会拼接成"官方名 (中文名)"）
+#   category            可选  str，如 "[产品专项]"/"[电磁兼容]"/"[有害物质]"/"[回收义务]"/
+#                       "[通用兜底]"/"[运输底层]"；缺省兜底为 "其他"（regulations）
+#                       或 "基础要求"（universal_requirements），见 get_regulation_dicts()
+#   status              可选  str，active / disputed / conditional / updating；
+#                       disputed 会触发 node_validate 评分时的双模板分支（如 LVD_2014_35）；
+#                       通过 get_regulation_meta() 读取，供 relevance 打分注入身份上下文
+#   effective_date      可选  str，YYYY-MM-DD，生效日期（仅展示用，不参与时效评分逻辑）
+#   notes               可选  str，人工维护的合规要点说明，node_report 直接展示
+#   search_query        建议填  str，法规专项检索词；未配置时 get_regulation_dicts()
+#                       降级为 name 本身
+#   applies_to          仅 CROSS_MARKET.universal_requirements 使用，固定值 ALL
+#   document_type       可选  str，仅当前值为 "purchasable_standard"（如 UN 38.3 /
+#                       IEC系列）时才需要填写；标记该标准正文不可被搜索引擎索引到，
+#                       驱动 node_retrieve 走双轨检索
+#   catalog_query       配合 document_type=purchasable_standard 使用，str，
+#                       官方目录页窄查询词（轨道A），供 get_catalog_query_map() 读取
+#   known_url_anchors   可选  list[dict]，人工核实过的固定URL兜底表，可直接挂在任意
+#                       regulation 条目自身（2026-07新增），也可能来自
+#                       CROSS_MARKET.known_url_anchors（按 regulation_id 合并，
+#                       两处不可重复定义同一 id，否则 get_known_url_anchors() 抛错）。
+#                       单条字段：url / title / name_zh / source_category / verified_date / note
+#   is_cross_market     仅 universal_requirements 条目由 config_loader 自动打标注入
+#                       （load_market_config()运行时写入），不需要人工在 yaml 里填写
+#
+# ── CROSS_MARKET 专属字段 ──
+#   official_sources        跨市场标准机构（IEC/ISO/UNECE/CENELEC），tier区分S/A
+#   recognized_third_party   被动识别名单（TÜV/UL/SGS等商业检测机构），
+#                            不进 include_domains，仅供结果命中时识别+评级；
+#                            字段：name / domain / tier（默认B）
+#   universal_requirements   全球通用标准（UN_38_3/IEC_62133_2/IEC_62368_1），
+#                            字段结构同上方"regulation 条目字段"
+#   known_url_anchors        字典形式（非list），key为regulation_id，value为
+#                            单个anchor dict 或 anchor dict 列表
+#
+# ── SEARCH_CONFIG 字段 ──
+#   max_results.keyword_specific / seed_generic / cross_market   均为 int，
+#   Tavily单次检索条数，缺省时 get_search_max_results() 兜底为5
+#
+# ── RECENCY_MODEL_OVERRIDES 字段 ──
+#   versioned   dict[域名, 正则pattern]，官方原文与合并版本分开发布的域名例外
+#   static      list[域名]，暂不确定是否持续维护、保守按年份衰减评分的域名
+#   （未列入两表的官方域名默认按 "living" 模型处理，见
+#   get_document_model_for_domain() 说明）
+#
+# ── PRODUCT_KEYWORDS 字段 ──
+#   顶层为 {品类canonical_key: [关键词, ...]}，按品类而非市场维护，
+#   key 需与 config_loader.CATEGORY_REGISTRY 的 canonical_key 一致
+#   （通过 get_product_keywords() 做别名归一化查表，见该函数文档）
+
+# ══════════════════════════════════════════════
+# 第一级：核心市场（Tier 1）
+# ══════════════════════════════════════════════
+
+EU:
+  tier: 1
+  official_sources:
+    # ── S级：欧盟最高立法机构，直接发布法规原文 ──
+    - name: EUR-Lex
+      url: https://eur-lex.europa.eu
+      domain: eur-lex.europa.eu
+      tier: S
+    - name: 欧盟委员会
+      url: https://commission.europa.eu
+      domain: commission.europa.eu
+      tier: S
+    - name: 欧盟执行委员会（DG）
+      url: https://ec.europa.eu
+      domain: ec.europa.eu
+      tier: S
+    - name: 欧盟化学品管理局（ECHA）
+      url: https://echa.europa.eu
+      domain: echa.europa.eu
+      tier: S
+  regulations:
+    - id: EU_2023_1542
+      name: "Battery Regulation (EU) 2023/1542"
+      category: "[产品专项]"
+      status: active
+      effective_date: "2024-08-18"
+      notes: "替代旧指令2006/66/EC；覆盖电池安全、EPR注册、碳足迹申报、数字电池护照"
+      search_query: "Battery Regulation EU 2023/1542 portable power bank compliance EUR-Lex official text"
+    - id: EU_2023_988
+      name: "GPSR (EU) 2023/988"
+      category: "[通用兜底]"
+      status: active
+      effective_date: "2024-12-13"
+      notes: "充电宝电压低于LVD门槛，安全要求由本法规通过EN IEC 62368-1承接；中国出口商须在EU境内指定责任人"
+      search_query: "GPSR EU 2023/988 General Product Safety Regulation power bank EN IEC 62368-1 EUR-Lex"
+    - id: EMC_2014_30
+      name: "EMC Directive 2014/30/EU"
+      category: "[电磁兼容]"
+      status: active
+      notes: "测试标准：EN 55032（发射）、EN 55035（抗扰度）"
+      search_query: "EMC Directive 2014/30/EU electromagnetic compatibility power bank EN 55032 EUR-Lex"
+    - id: ROHS_2011_65
+      name: "RoHS 2011/65/EU + Amendment 2015/863"
+      category: "[有害物质]"
+      status: active
+      notes: "限制铅、汞、镉等10种物质；CE标志前置条件"
+      search_query: "RoHS 2011/65/EU Amendment 2015/863 portable power bank hazardous substances EUR-Lex"
+    - id: REACH_1907_2006
+      name: "REACH (EC) 1907/2006"
+      category: "[有害物质]"
+      status: active
+      notes: "限制SVHC（高度关注物质）；不属于CE框架，单独合规，容易被遗漏"
+      search_query: "REACH EC 1907/2006 SVHC portable power bank ECHA compliance requirements"
+      known_url_anchors:
+        - url: "https://eur-lex.europa.eu/eli/reg/2006/1907/oj"
+          title: "REACH Regulation (EC) No 1907/2006 — consolidated text"
+          name_zh: "REACH条例（EC）1907/2006 合并版本"
+          source_category: null
+          verified_date: "2026-07-08"
+          note: "REACH条例本体（合并版本），法规框架文本，官方EUR-Lex页面"
+        - url: "https://www.echa.europa.eu/en/candidate-list-table"
+          title: "Candidate List of substances of very high concern for Authorisation (SVHC)"
+          name_zh: "高度关注物质（SVHC）候选清单"
+          source_category: "dynamic_list_reference"
+          verified_date: "2026-07-08"
+          note: "ECHA官方SVHC候选清单查询入口，动态更新，非固定文本，需以官网当前查询结果为准"
+    - id: WEEE_2012_19
+      name: "WEEE 2012/19/EU"
+      category: "[回收义务]"
+      status: active
+      notes: "须在EU成员国注册EPR"
+      search_query: "WEEE Directive 2012/19/EU portable power bank EPR registration EU member state"
+    - id: LVD_2014_35
+      name: "LVD 2014/35/EU"
+      category: "[产品专项]"
+      status: disputed
+      notes: "【存疑】标准充电宝工作电压低于75V DC，理论上不在LVD适用范围内；安全要求由GPSR承接；测试标准EN 62368-1相同，实际影响有限；报告中需注明此技术争议，建议用户向认证机构确认"
+      search_query: "LVD 2014/35/EU low voltage directive power bank scope applicability 75V threshold EUR-Lex"
+    - id: EU_RED_2014_53
+      name: "RED (EU) 2014/53/EU"
+      category: "[产品专项]"
+      status: conditional
+      notes: "条件适用：仅当充电宝含无线充电（Qi/WPT）或蓝牙等无线发射/接收模块时适用；纯USB充电款不适用，安全要求由GPSR承接（与LVD情形相同）；2025年8月起对联网无线设备新增网络安全条款（Art.3(3)(d)(e)(f)）"
+      search_query: "RED 2014/53/EU Radio Equipment Directive wireless charging power bank EUR-Lex"
+  seed_queries:
+    - "Battery Regulation 2023/1542 portable power bank compliance EUR-Lex"
+    - "GPSR 2023/988 power bank requirements general product safety"
+    - "CE marking power bank EMC RoHS requirements 2024 2025"
+    - "EU battery regulation EPR registration portable power bank"
+    - "REACH SVHC portable power bank EU requirements ECHA"
+  language: EN
+
+# ──────────────────────────────────────────────
+
+US:
+  tier: 1
+  official_sources:
+    # ── S级：美国联邦监管机构 ──
+    - name: FCC（美国联邦通信委员会）
+      url: https://www.fcc.gov
+      domain: fcc.gov
+      tier: S
+    - name: CPSC（美国消费品安全委员会）
+      url: https://www.cpsc.gov
+      domain: cpsc.gov
+      tier: S
+    - name: FTC（美国联邦贸易委员会）
+      url: https://www.ftc.gov
+      domain: ftc.gov
+      tier: S
+  regulations:
+    - id: FCC_PART15
+      name: "FCC 47 CFR Part 15"
+      category: "[电磁兼容]"
+      status: active
+      notes: "EMC强制要求，防止电磁干扰；所有电子产品强制"
+      search_query: "FCC 47 CFR Part 15 portable power bank EMC certification requirements fcc.gov"
+    - id: UL_2056
+      name: "UL 2056"
+      category: "[产品专项]"
+      status: active
+      notes: "充电宝专用安全标准；亚马逊自2025年起要求提供UL 2056或IEC 62368-1文件及UN 38.3报告"
+      search_query: "UL 2056 portable power bank safety standard requirements Amazon 2025"
+    - id: UL_62368_1
+      name: "UL 62368-1"
+      category: "[产品专项]"
+      status: active
+      notes: "可替代UL 2056；IEC 62368-1的美国本地化版本"
+      search_query: "UL 62368-1 power bank safety standard US alternative UL 2056"
+    - id: IATA_PI965
+      name: "IATA PI965 / UN3480"
+      category: "[运输底层]"
+      status: active
+      effective_date: "2026-01-01"
+      notes: "2026年1月1日起，所有航空运输锂电池须在充电量≤30%状态下运输"
+      search_query: "IATA PI965 UN3480 lithium battery air transport 30 percent charge requirement 2026"
+  seed_queries:
+    - "FCC Part 15 power bank certification requirements portable"
+    - "UL 2056 portable power bank safety standard requirements"
+    - "CPSC portable battery charger safety recall 2024 2025"
+    - "Amazon power bank UL 2056 compliance requirement 2025"
+  language: EN
+
+# ──────────────────────────────────────────────
+
+UK:
+  tier: 1
+  official_sources:
+    # ── S级：英国立法机构和产品安全主管机构 ──
+    - name: UK Legislation（英国官方法律法规数据库）
+      url: https://www.legislation.gov.uk
+      domain: legislation.gov.uk
+      tier: S
+    - name: OPSS（英国产品安全与标准办公室）
+      url: https://www.gov.uk/government/organisations/office-for-product-safety-and-standards
+      domain: gov.uk
+      tier: S
+  regulations:
+    - id: UKCA
+      name: "UKCA marking (UK Conformity Assessed)"
+      name_zh: "UKCA合规标志"
+      category: "[通用兜底]"
+      status: active
+      notes: "脱欧后替代CE，技术要求高度对齐EU体系；2025年起在英国市场强制"
+      search_query: "UKCA marking portable power bank UK requirements 2025 legislation.gov.uk"
+    - id: UK_EES_2016
+      name: "UK Electrical Equipment (Safety) Regulations 2016"
+      category: "[产品专项]"
+      status: active
+      notes: "对应EU LVD 2014/35/EU；同样存在充电宝电压门槛争议"
+      search_query: "UK Electrical Equipment Safety Regulations 2016 power bank low voltage legislation.gov.uk"
+    - id: UK_EMC_2016
+      name: "UK Electromagnetic Compatibility Regulations 2016"
+      category: "[电磁兼容]"
+      status: active
+      notes: "对应EU EMC Directive 2014/30/EU"
+      search_query: "UK Electromagnetic Compatibility Regulations 2016 power bank EMC compliance gov.uk"
+    - id: UK_ROHS_2012
+      name: "UK RoHS Regulations 2012"
+      category: "[有害物质]"
+      status: active
+      notes: "对应EU RoHS 2011/65/EU"
+      search_query: "UK RoHS Regulations 2012 portable power bank hazardous substances legislation.gov.uk"
+    - id: UK_BATTERY_REG
+      name: "UK Battery Regulations"
+      category: "[产品专项]"
+      status: updating
+      notes: "【需关注】正在对标EU 2023/1542更新中，关注进展，现行版本仍为旧框架"
+      search_query: "UK Battery Regulations update 2024 2025 portable power bank gov.uk legislation"
+    - id: UK_RED_2017
+      name: "UK Radio Equipment Regulations 2017 (SI 2017/1206)"
+      category: "[产品专项]"
+      status: conditional
+      notes: "对应EU RED 2014/53/EU；同样仅当充电宝含无线充电/蓝牙模块时适用；2017年12月26日起生效"
+      search_query: "UK Radio Equipment Regulations 2017 SI 2017 1206 wireless power bank legislation.gov.uk"
+  seed_queries:
+    - "UKCA marking power bank requirements legislation UK"
+    - "UK product safety portable battery charger OPSS 2024 2025"
+    - "UK battery regulations update 2024 gov.uk"
+    - "UK RoHS electrical equipment safety regulations portable power bank"
+  language: EN
+
+# ══════════════════════════════════════════════
+# 第二级：重要市场（Tier 2）
+# ══════════════════════════════════════════════
+
+JP:
+  tier: 2
+  official_sources:
+    # ── S级：日本经济产业省及下属机构 ──
+    - name: METI（日本经济产业省）
+      url: https://www.meti.go.jp
+      domain: meti.go.jp
+      tier: S
+    - name: NITE（日本制品安全协会）
+      url: https://www.nite.go.jp
+      domain: nite.go.jp
+      tier: S
+    - name: 日本总务省（电波法主管机构）
+      url: https://www.soumu.go.jp
+      domain: soumu.go.jp
+      tier: S                          # ← 新增条目：电波法/技适认证主管机构
+  regulations:
+    - id: JP_PSE_CIRCLE
+      name: "PSE marking (Electrical Appliance and Material Safety Act, 丸PSE)"
+      name_zh: "丸PSE圆形标志（电安法）"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；依据《电器及材料安全法》（电安法）；充电宝属于特定电气用品以外的电气用品，使用圆形PSE标志"
+      search_query: "PSE certification portable power bank Japan METI denki yohin anzen ho meti.go.jp"
+    - id: JIS_C_8712
+      name: "JIS C 8712"
+      category: "[产品专项]"
+      status: active
+      notes: "锂电池安全测试标准"
+      search_query: "JIS C 8712 lithium battery safety standard Japan portable power bank"
+    - id: JIS_C_8714
+      name: "JIS C 8714"
+      category: "[产品专项]"
+      status: active
+      notes: "锂电池性能标准"
+      search_query: "JIS C 8714 lithium battery performance standard Japan power bank"
+    - id: JP_METI_GBIZ
+      name: "GBiz-ID Business Registration (METI)"
+      name_zh: "METI经济产业省商业注册（GBiz-ID）"
+      category: "[产品专项]"
+      status: active
+      effective_date: "2025-12-25"
+      notes: "2025年12月25日起强制；海外直邮卖家被认定为'指定进口商'，须独立完成注册并承担合规责任"
+      search_query: "METI GBiz-id overseas seller designated importer registration Japan 2025 meti.go.jp"
+  seed_queries:
+    - "PSE certification portable power bank Japan METI requirements"
+    - "JIS C 8712 lithium battery safety standard Japan"
+    - "Japan METI GBiz-id overseas seller registration 2025"
+    - "充電器 モバイルバッテリー PSE 認証 要件"
+  language: JA
+  language_note: "日语条目：提取结构化元数据（法规名称、发布机构、生效日期），不做全文翻译"
+
+# ──────────────────────────────────────────────
+
+KR:
+  tier: 2
+  official_sources:
+    # ── S级：韩国国家标准和无线电监管机构 ──
+    - name: KATS（韩国国家技术标准院）
+      url: https://www.kats.go.kr
+      domain: kats.go.kr
+      tier: S
+    - name: RRA（韩国国家无线电研究院）
+      url: https://www.rra.go.kr
+      domain: rra.go.kr
+      tier: S
+  regulations:
+    - id: KR_KC
+      name: "KC Mark (Korea Certification)"
+      name_zh: "KC认证标志"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；电气安全认证；测试标准KC 62133-2；由KATS管辖"
+      search_query: "KC certification portable power bank Korea electrical safety KC 62133-2 kats.go.kr"
+    - id: KR_KCC
+      name: "KCC EMC Certification (Korea Communications Commission)"
+      name_zh: "KCC电磁兼容认证"
+      category: "[电磁兼容]"
+      status: active
+      notes: "强制；EMC电磁兼容认证；测试标准KN32/KN35；由RRA管辖；KC和KCC需独立申请，缺一不可"
+      search_query: "KCC EMC certification power bank Korea KN32 KN35 rra.go.kr electromagnetic compatibility"
+    - id: KR_ELEC_SAFETY_ACT
+      name: "전기용품 및 생활용품 안전관리법"
+      name_zh: "电气用品及生活用品安全管理法"
+      category: "[产品专项]"
+      status: active
+      notes: "KC认证（KR_KC条目）的法律依据本身，由KATS依据第5条管辖；现行法律名称已扩大覆盖范围至生活用品（旧名仅为电气用品安全管理法）"
+      search_query: "전기용품 및 생활용품 안전관리법 KC 인증 법적근거 kats.go.kr"
+  seed_queries:
+    - "KC certification portable power bank Korea requirements"
+    - "KCC EMC certification power bank Korea"
+    - "한국 KC인증 모바일보조배터리 요건"
+    - "Korea power bank KC KCC certification 2024 2025"
+  language: KO
+  language_note: "韩语条目：提取结构化元数据（法规名称、发布机构、生效日期），不做全文翻译"
+
+# ──────────────────────────────────────────────
+
+AU:
+  tier: 2
+  official_sources:
+    # ── S级：澳大利亚联邦监管机构 ──
+    - name: ACMA（澳大利亚通信与媒体管理局）
+      url: https://www.acma.gov.au
+      domain: acma.gov.au
+      tier: S
+    - name: ACCC（澳大利亚竞争与消费者委员会）
+      url: https://www.accc.gov.au
+      domain: accc.gov.au
+      tier: S
+    - name: Energy Rating（澳大利亚能效标签主管机构）
+      url: https://www.energyrating.gov.au
+      domain: energyrating.gov.au
+      tier: S
+    # ── A级：州级电气监管机构联合委员会 ──
+    - name: ERAC（澳大利亚/新西兰电气监管当局委员会）
+      url: https://www.erac.gov.au
+      domain: erac.gov.au
+      tier: A
+  regulations:
+    - id: AU_RCM
+      name: "RCM mark (Regulatory Compliance Mark)"
+      name_zh: "RCM合规标志"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；整合了原SAA（安全）和C-Tick（EMC）两个标志为一个统一标志"
+      search_query: "RCM mark portable power bank Australia regulatory compliance acma.gov.au accc.gov.au"
+    - id: AU_AS_NZS_62368
+      name: "AS/NZS 62368-1"
+      category: "[产品专项]"
+      status: active
+      notes: "电气安全测试标准；IEC 62368-1的澳新本地化版本"
+      search_query: "AS/NZS 62368-1 portable power bank electrical safety standard Australia New Zealand"
+    - id: AU_ACMA_EMC
+      name: "ACMA EMC Framework"
+      name_zh: "ACMA电磁兼容框架"
+      category: "[电磁兼容]"
+      status: active
+      notes: "电磁兼容要求；通过RCM标志体现"
+      search_query: "ACMA EMC framework portable power bank electromagnetic compatibility RCM acma.gov.au"
+    - id: AU_AS_NZS_4268
+      name: "AS/NZS 4268:2017"
+      category: "[产品专项]"
+      status: conditional
+      notes: "条件适用：短距射频设备（SRD）标准，覆盖蓝牙/无线充电等射频模块；仅当充电宝含此类模块时适用；由ACMA无线电频谱许可框架管辖（RCM标志覆盖范围内）"
+      search_query: "AS NZS 4268 short range devices wireless power bank Australia radiocommunications"
+  seed_queries:
+    - "RCM mark portable power bank Australia requirements"
+    - "AS/NZS 62368-1 power bank compliance Australia"
+    - "Australia portable battery charger regulatory compliance 2024 2025"
+  language: EN
+
+# ──────────────────────────────────────────────
+
+SA:
+  tier: 2
+  official_sources:
+    # ── S级：沙特及海湾地区最高标准机构 ──
+    - name: SASO（沙特标准、计量和质量组织）
+      url: https://www.saso.gov.sa
+      domain: saso.gov.sa
+      tier: S
+    - name: UAE ESMA（阿联酋标准和计量局）
+      url: https://www.esma.gov.ae
+      domain: esma.gov.ae
+      tier: S
+    # ── A级：官方授权注册平台（非立法机构，是执行入口） ──
+    - name: SABER平台（沙特产品符合性认证平台）
+      url: https://www.saber.sa
+      domain: saber.sa
+      tier: A
+  regulations:
+    - id: SA_SASO_COC
+      name: "SASO Certificate of Conformity (CoC)"
+      name_zh: "SASO合规证书"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；须在SABER平台注册；针对沙特市场"
+      search_query: "SASO CoC certificate of conformity portable power bank SABER registration Saudi Arabia saso.gov.sa"
+    - id: SA_GMARK
+      name: "G-Mark (Gulf Conformity Mark)"
+      name_zh: "G-Mark海湾合规标志"
+      category: "[产品专项]"
+      status: active
+      notes: "GCC六国（沙特、UAE、科威特、卡塔尔、巴林、阿曼）通用；低压电气产品强制"
+      search_query: "G-Mark GCC certification portable power bank Gulf countries low voltage electrical"
+    - id: SA_BATTERY_SAFETY
+      name: "SASO Technical Regulation for Electric Batteries"
+      name_zh: "SASO电池安全技术法规"
+      category: "[产品专项]"
+      status: active
+      notes: "包括有害物质测试和耐久性测试"
+      search_query: "SASO battery safety standard portable power bank hazardous substances durability test saso.gov.sa"
+    - id: UAE_ECAS
+      name: "UAE ECAS (Emirates Conformity Assessment Scheme)"
+      name_zh: "阿联酋合规评估计划认证"
+      category: "[产品专项]"
+      status: active
+      notes: "UAE市场额外要求；在ESMA管辖范围内"
+      search_query: "UAE ECAS certification portable power bank ESMA requirements esma.gov.ae"
+    - id: SA_IECEE
+      name: "SASO IECEE Recognition Certificate"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；基于IECEE CB Scheme测试报告/证书，SASO官方清单已明确将Mobile Batteries(Power Bank)列入强制范围；与SASO CoC并行要求，自2021年起分批扩大覆盖品类，证书有效期1年"
+      search_query: "SASO IECEE Recognition Certificate power bank CB scheme saso.gov.sa SABER"
+  seed_queries:
+    - "SASO CoC portable power bank Saudi Arabia SABER registration"
+    - "G-Mark GCC certification power bank requirements"
+    - "UAE ECAS power bank certification ESMA requirements"
+    - "Saudi Arabia power bank battery safety requirements 2024 2025"
+  language: AR
+  language_note: "阿拉伯语条目：提取结构化元数据（法规名称、发布机构、生效日期），不做全文翻译"
+
+# ══════════════════════════════════════════════
+# 第三级：监控市场（Tier 3，政策变化快）
+# ══════════════════════════════════════════════
+
+IN:
+  tier: 3
+  official_sources:
+    # ── S级：印度联邦部委级机构 ──
+    - name: BIS（印度标准局）
+      url: https://www.bis.gov.in
+      domain: bis.gov.in
+      tier: S
+    - name: MeitY（印度电子和信息技术部）
+      url: https://www.meity.gov.in
+      domain: meity.gov.in
+      tier: S
+  regulations:
+    - id: IN_BIS_CRS
+      name: "BIS CRS (Compulsory Registration Scheme)"
+      name_zh: "BIS强制注册计划"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；依据IS 13252（过渡）或IS/IEC 62368-1:2023（新标准）；2025年10月MeitY正式引入新标准，过渡期至2028年11月，新旧标准并行期间需关注认证依据选择"
+      search_query: "BIS CRS registration portable power bank India IS/IEC 62368-1 2023 mandatory bis.gov.in"
+    - id: IN_WPC
+      name: "WPC Type Approval (Wireless Planning & Coordination Wing)"
+      name_zh: "WPC无线电规划协调委员会型式批准"
+      category: "[产品专项]"
+      status: conditional
+      notes: "条件适用：如充电宝含无线充电模块须额外申请"
+      search_query: "WPC type approval India wireless charging power bank Wireless Planning Coordination meity.gov.in"
+    - id: IN_BIS_IS16046
+      name: "BIS IS 16046 (Part 2):2018 / IEC 62133-2:2017"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；锂电池安全标准，由MeitY依据《电子与信息技术产品强制注册令》2021年纳入CRS体系；与IN_BIS_CRS（整机标准）并行，分别针对电芯/电池组与整机；2026年2月BIS发布额定容量核实新指引，需关注执行细节"
+      search_query: "IS 16046 Part 2 2018 IEC 62133-2 lithium battery power bank BIS CRS bis.gov.in"
+  seed_queries:
+    - "BIS CRS certification portable power bank India requirements"
+    - "India IS/IEC 62368-1 2023 power bank mandatory certification MeitY"
+    - "BIS power bank registration update 2024 2025"
+    - "India WPC approval wireless charging power bank"
+  language: EN
+  risk_note: "【第三级监控市场】政策变化频繁，建议每月检查BIS公告；IS/IEC 62368-1:2023过渡期动态需持续追踪"
+
+# ──────────────────────────────────────────────
+
+TH:
+  tier: 3
+  official_sources:
+    # ── S级：泰国最高标准立法机构 ──
+    - name: TISI（泰国工业标准局）
+      url: https://www.tisi.go.th
+      domain: tisi.go.th
+      tier: S
+    # ── A级：泰国数字经济执行机构（非立法，授权执行） ──
+    - name: ETDA（泰国电子交易发展署）
+      url: https://www.etda.or.th
+      domain: etda.or.th
+      tier: A                          # ← 修正：ETDA是执行机构，非标准立法机构，定级A
+  regulations:
+    - id: TH_TISI
+      name: "TISI Certification (มอก.)"
+      name_zh: "泰国工业标准局强制认证"
+      category: "[产品专项]"
+      status: active
+      effective_date: "2019-01-01"
+      notes: "强制；标准TIS 2879-2560；2019年起充电宝列为强制认证品类"
+      search_query: "TISI certification portable power bank Thailand TIS 2879 mandatory tisi.go.th"
+    - id: TH_ETDA_2025
+      name: "ETDA Digital Platform Services Act B.E. 2566 (2023)"
+      name_zh: "ETDA数字平台服务法（2025年充电宝执法升级）"
+      category: "[产品专项]"
+      status: active
+      effective_date: "2025-12-01"
+      notes: "2025年12月将充电宝列入高风险产品清单，电商平台执法力度升级"
+      search_query: "ETDA Thailand high risk product portable power bank 2025 digital market regulation etda.or.th"
+  seed_queries:
+    - "TISI certification power bank Thailand TIS 2879 requirements"
+    - "Thailand ETDA high risk product power bank 2025"
+    - "ไฟฉายพกพา แบตเตอรี่สำรอง มาตรฐาน TISI ประเทศไทย"
+  language: TH
+  language_note: "泰语条目：仅提取元数据（法规名称、发布机构、生效日期），标注'建议人工核实'"
+  risk_note: "【第三级监控市场】TISI官网以泰语为主，英文信息有限；ETDA 2025新规执法方式尚待观察"
+
+# ──────────────────────────────────────────────
+
+BR:
+  tier: 3
+  official_sources:
+    # ── S级：巴西联邦监管机构 ──
+    - name: ANATEL（巴西国家电信局）
+      url: https://www.anatel.gov.br
+      domain: anatel.gov.br
+      tier: S
+    - name: INMETRO（巴西国家计量、质量和技术研究院）
+      url: https://www.inmetro.gov.br
+      domain: inmetro.gov.br
+      tier: S
+  regulations:
+    - id: BR_ANATEL
+      name: "ANATEL Homologação (Resolução 715/2019)"
+      name_zh: "ANATEL产品认证（无线电通信设备强制认证）"
+      category: "[产品专项]"
+      status: active
+      notes: "强制；充电宝归入二类电信产品；每两年更新认证"
+      search_query: "ANATEL certificacao power bank Brasil produto telecomunicacao anatel.gov.br"
+    - id: BR_ANATEL_2026
+      name: "ANATEL Resolução 780/2025 (Marketplace Enforcement)"
+      name_zh: "ANATEL 780/2025新规（2026年5月起加强进口执法）"
+      category: "[产品专项]"
+      status: active
+      effective_date: "2026-05-25"
+      notes: "2026年5月25日起新规实施；仅认证持有人可进口相关产品；所有进口申报须附有效认证码；执法力度显著升级"
+      search_query: "ANATEL nova regulamentacao 2026 power bank importacao certificado anatel.gov.br"
+    - id: BR_INMETRO
+      name: "INMETRO Portaria 232/2021 (Market Surveillance)"
+      name_zh: "INMETRO市场监管电气安全要求"
+      category: "[产品专项]"
+      status: active
+      notes: "电气安全补充要求"
+      search_query: "INMETRO carregador portatil bateria seguranca eletrica certificacao inmetro.gov.br"
+  seed_queries:
+    - "ANATEL certificação power bank Brasil requisitos"
+    - "INMETRO carregador portatil bateria certificacao Brasil"
+    - "Brazil ANATEL power bank new regulation 2026 import requirements"
+    - "Brazil portable power bank certification update 2025 2026"
+  language: PT
+  language_note: "葡语条目：仅提取元数据（法规名称、发布机构、生效日期），标注'建议人工核实'"
+  risk_note: "【第三级监控市场】2026年5月新规执法力度升级，需重点监控ANATEL公告"
+
+# ══════════════════════════════════════════════
+# 跨所有市场的底层标准
+# ══════════════════════════════════════════════
+
+CROSS_MARKET:
+  # ── 标准类官方来源（区别于各市场的法规类官方来源，专供 universal_requirements 补全检索使用）──
+  official_sources:
+    - name: IEC（国际电工委员会）
+      url: https://www.iec.ch
+      domain: iec.ch
+      tier: S
+    - name: IEC Webstore
+      url: https://webstore.iec.ch
+      domain: webstore.iec.ch
+      tier: S
+    - name: ISO（国际标准化组织）
+      url: https://www.iso.org
+      domain: iso.org
+      tier: S
+    - name: UNECE（联合国欧洲经济委员会）
+      url: https://unece.org
+      domain: unece.org
+      tier: S
+    - name: CENELEC（欧洲电工标准化委员会）
+      url: https://www.cenelec.eu
+      domain: cenelec.eu
+      tier: A
+  # ── 已知第三方检测认证机构（被动识别名单，区别于上面的 official_sources）──
+  # 职责边界：official_sources 会被传入 Tavily 的 include_domains，是"主动搜索目标"；
+  # 这里的域名不进 include_domains，系统不会主动去这些站点搜索，
+  # 只在结果自然命中时用于识别机构名称 + 给权威等级评分（被动识别）。
+  # 原因：TÜV/UL/SGS/Intertek 等属于商业检测机构，不是法规/标准发布方，
+  # 主动搜索它们没有意义，只需要在它们自然出现时能被正确识别和评级。
+  recognized_third_party:
+    - name: TÜV南德
+      domain: tuvsud.com
+      tier: B
+    - name: TÜV莱茵
+      domain: tuv.com
+      tier: B
+    - name: UL美华
+      domain: ul.com
+      tier: B
+    - name: 天祥集团
+      domain: intertek.com
+      tier: B
+    - name: SGS通标
+      domain: sgs.com
+      tier: B
+    - name: 必维国际
+      domain: bureauveritas.com
+      tier: B
+    - name: 德凯认证
+      domain: dekra.com
+      tier: B
+    - name: 第三方标准检索平台（iteh.ai）
+      domain: standards.iteh.ai
+      tier: B
+    # ── 本轮新增：覆盖欧美其他常见机构 + 此前完全空缺的日韩澳市场 + 中国本土机构 ──
+    - name: Element材料技术
+      domain: element.com
+      tier: B
+    - name: Eurofins
+      domain: eurofins.com
+      tier: B
+    - name: Nemko
+      domain: nemko.com
+      tier: B
+    - name: CSA集团
+      domain: csagroup.org
+      tier: B
+    - name: RINA
+      domain: rina.org
+      tier: B
+    - name: JQA（日本品质保证机构）
+      domain: jqa.jp
+      tier: B
+    - name: JET（日本电气安全环境研究所）
+      domain: jet.or.jp
+      tier: B
+    - name: KTL（韩国产业技术试验院）
+      domain: ktl.re.kr
+      tier: B
+    - name: TTA（韩国信息通信技术协会）
+      domain: tta.or.kr
+      tier: B
+    - name: Global Mark（澳大利亚RCM认证常用机构）
+      domain: globalmark.com.au
+      tier: B
+    - name: CQC（中国质量认证中心）
+      domain: cqc.com.cn
+      tier: B
+    - name: 华测/普尼测试
+      domain: ponytest.com
+      tier: B
+    - name: 华测检测（CTI）
+      domain: cticert.com
+      tier: B
+  universal_requirements:
+    - id: UN_38_3
+      name: "UN 38.3 Lithium Battery Transport Safety Tests"
+      name_zh: "锂电池运输安全测试（联合国危险货物建议书）"
+      category: "[运输底层]"
+      applies_to: ALL
+      notes: "航空/海运/陆运，所有市场强制；不属于某一国认证，但缺了哪个市场都不收货；2026年1月起IATA要求充电量≤30%状态下运输"
+      search_query: "UN 38.3 lithium battery transport safety test portable power bank all markets mandatory"
+      document_type: purchasable_standard   # ← 新增：标记该标准正文不可能被搜索引擎索引到（联合国手册章节/付费标准），
+                                            #   驱动 node_retrieve 走"官方目录页确认 + 权威二次解读"双轨检索，
+                                            #   而不是无限重试一个注定 0 结果的全文搜索
+      catalog_query: "UNECE Manual of Tests and Criteria Part III 38.3 lithium battery"
+      # ← 窄查询：只用于轨道A（官方目录页确认），不追求正文内容，命中就足以证明"标准存在、编号有效"
+    - id: IEC_62133_2
+      name: "IEC 62133-2 Safety for portable sealed secondary lithium cells"
+      name_zh: "锂离子电池安全标准"
+      category: "[产品专项]"
+      applies_to: ALL
+      notes: "EU Battery Regulation核心引用标准；CB证书可简化EU/JP/KR认证流程"
+      search_query: "IEC 62133-2 lithium ion battery safety standard portable power bank CB certificate"
+      document_type: purchasable_standard
+      catalog_query: "IEC 62133-2 webstore.iec.ch publication details"
+    - id: IEC_62368_1
+      name: "IEC 62368-1 Audio/video, IT and communication technology equipment"
+      name_zh: "音视频及IT设备安全标准"
+      category: "[产品专项]"
+      applies_to: ALL
+      notes: "充电宝安全测试全球基础标准；各市场有本地化版本（EN 62368-1 / AS/NZS 62368-1 / JIS C 62368-1 / KS C IEC 62368-1）"
+      search_query: "IEC 62368-1 portable power bank global safety standard localized versions EN AS/NZS JIS"
+      document_type: purchasable_standard
+      catalog_query: "IEC 62368-1 webstore.iec.ch publication details edition"
+  # ══════════════════════════════════════════════
+  # 人工核实锚点表（区别于 catalog_query 的自动搜索）
+  # ══════════════════════════════════════════════
+  # 用途：UN 38.3 / IEC 系列这类"手册子章节/付费标准"官方目录页几年才变一次，
+  # 靠 Tavily 每次现搜的成功率不稳定（官网索引本来就稀疏）。这里维护一张
+  # 极小的、人工核实过的固定锚点表，retrieve 阶段命中则直接使用，不再发请求。
+  #
+  # 维护要求（务必遵守，否则这张表会变成新的 AUTHORITY_LEVEL_MAP 式技术债）：
+  #   - 每条必须人工打开链接确认有效后才能写入/更新 verified_date
+  #   - 建议每 3~6 个月人工复核一次链接有效性
+  #   - 只收录"官方域名下的目录/摘要/公开PDF页"，不收录第三方转售/解读页
+  #     （第三方解读页走轨道B的动态搜索，不进这张表）
+  known_url_anchors:
+    UN_38_3:
+      url: "https://unece.org/info/publications/pub/2590"
+      title: "UN Manual of Tests and Criteria (Rev.7)"
+      name_zh: "联合国《试验和标准手册》第7修订版（含第三部分38.3锂电池运输试验）"
+      verified_date: "2026-07-04"
+      note: "UNECE官方Publication页面，提供Rev.7全文PDF下载，包含Part III Section 38.3。"
+    IEC_62133_2:
+      url: "https://webstore.iec.ch/publication/32662"
+      title: "IEC 62133-2:2017 — Secondary cells and batteries containing alkaline or other non-acid electrolytes — Part 2: Lithium systems"
+      name_zh: "IEC 62133-2:2017 便携式密封二次锂电池安全要求"
+      verified_date: "2026-07-04"
+      note: "IEC官方Webstore出版物页面（Publication 32662）。"
+    IEC_62368_1:
+      url: "https://webstore.iec.ch/publication/27412"
+      title: "IEC 62368-1:2018 — Audio/video, information and communication technology equipment — Part 1: Safety requirements"
+      name_zh: "IEC 62368-1:2018 音视频、信息与通信技术设备 第1部分：安全要求"
+      verified_date: "2026-07-04"
+      note: "IEC官方Webstore出版物页面（Publication 27412）。"
+# ══ 上方内容保持不变，search_query 字段通过 str_replace 逐段注入 ══
+
+SEARCH_CONFIG:
+  max_results:
+    keyword_specific: 5    # 专项词（命中 keyword_regulation_map，域名精准），无需加量
+    seed_generic: 5        # seed 通用词（无归属，广撒网发现遗漏法规），适度加量
+    cross_market: 5       # 跨市场标准（UN38.3/IEC等，域名窄+付费墙多），加量换质量
+
+# ══════════════════════════════════════════════
+# 顶层立法时效判断例外表
+# ══════════════════════════════════════════════
+# 默认规则：顶层立法（level=顶层强制立法）来自任意官方域名 → 视为 living document，
+#           页面年份不参与时效扣分（多数政府监管机构官网本身就是"持续维护同一页面"
+#           的模式，用年份判过期是方法论错误，这条对10个市场普遍成立，不需要逐个标注）
+#
+# 下表只需要收录"不适用默认规则"的域名，两种情况：
+#   versioned → 官方原文与合并版本分开发布，需要按 pattern 判断链接类型（目前只有EUR-Lex）
+#   static    → 暂不确定官网是否持续维护，保守起见沿用原有年份衰减逻辑
+#               （IN/TH/BR 已在各自 risk_note/language_note 里标注为监控市场，
+#                默认保守处理；后续核实清楚可以直接删掉对应行，无需改代码）
+RECENCY_MODEL_OVERRIDES:
+  versioned:
+    eur-lex.europa.eu: '0\d{4}[LR]\d{4}-\d{8}'
+      # EU立法原文（32014L0035）与合并版（02014L0035-20211228）CELEX编号规律不同
+  static:
+    - bis.gov.in
+    - meity.gov.in
+    - tisi.go.th
+    - etda.or.th
+    - anatel.gov.br
+    - inmetro.gov.br
+
+# ══════════════════════════════════════════════
+# 品类关键词表（标题前置粗筛用，成本优化）
+# ══════════════════════════════════════════════
+# 用途：node_retrieve 检索节点判断"标题/摘要是否包含品类相关信号"，
+#       决定是否值得为该结果调用 node_validate 的语义相关性LLM评分。
+#       这不是一道正确性过滤（不丢弃任何结果），只影响成本。
+#       详见《RegPilot 过滤架构设计文档》v1.0 第4.1节。
+#
+# 按品类维护（不按市场），因为关键词是品类属性，10个市场共用同一份。
+# 未来扩展到更多消费电子品类时，只需要在此新增一个品类条目，
+# 不需要改动任何节点代码——遵循 YAML-first 原则。
+#
+# key 必须与 node_input 接收的 product_category 完全一致（或由
+# get_product_keywords() 做归一化匹配，见 config_loader.py 说明）。
+PRODUCT_KEYWORDS:
+  "portable power bank":
+    # ── 英语（EU/US/UK/AU/IN 共用）──
+    - power bank
+    - portable charger
+    - power banks
+    - portable battery
+    - portable battery pack
+    - lithium battery
+    - lithium-ion battery
+    - lithium ion battery
+    - battery pack
+    - rechargeable battery
+    - battery charger
+    # ── 简体中文（跨境出口商中文语境常用，非官方语言但检索/沟通高频）──
+    - 充电宝
+    - 移动电源
+    - 锂电池
+    # ── 日语（JP市场）──
+    - モバイルバッテリー
+    - 充電器
+    - リチウムイオン電池
+    - リチウム電池
+    # ── 韩语（KR市场）──
+    - 보조배터리
+    - 충전기
+    - 리튬이온배터리
+    - 리튬 배터리
+    # ── 泰语（TH市场）──
+    - พาวเวอร์แบงค์
+    - แบตเตอรี่สำรอง
+    - แบตเตอรี่ลิเธียม
+    - เครื่องชาร์จ
+    # ── 阿拉伯语（SA/UAE市场）──
+    - بطارية متنقلة
+    - بطارية محمولة
+    - بطارية ليثيوم
+    - شاحن
+    # ── 葡萄牙语（BR市场）──
+    - carregador portátil
+    - bateria portátil
+    - bateria de lítio
+    - carregador de bateria
+    # ── 繁体中文（预留：未来台湾/香港市场）──
+    - 行動電源
+    - 鋰電池
