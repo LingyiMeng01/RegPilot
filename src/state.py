@@ -206,8 +206,30 @@ class RegPilotState(TypedDict):
                                                 # 不需要重新解析整句话来判断缺了什么
 
     # ── 第1层：用户输入（由输入节点写入）──
-    target_market:    str
+    target_market: str
+    target_markets: Optional[List[str]]  # ← 补充遗漏：node_parse_input 现在同时写入
+                                         # target_markets（列表，供编排层/兼容判断用）
+                                         # 和 target_market（单值兼容字段，供 node_input
+                                         # 及下游单市场节点使用）。此前遗漏声明导致该字段
+                                         # 流经 parse_graph（StateGraph(RegPilotState)）时
+                                         # 被静默丢弃——LangGraph 只透传 TypedDict 里
+                                         # 显式声明的字段，这是本次踩坑的根本原因。
     product_category: str
+    # ══════════════════════════════════════════════
+    # RegPilotState 新增字段（插入到"第1层：用户输入"分组内）
+    # ══════════════════════════════════════════════
+    # ── 属性驱动重构新增字段 ──
+    product_attributes: Optional[Dict[str, Any]]
+    # 本次运行最终生效的产品属性（品类默认值 + 用户显式指定合并后），
+    # 由 node_parse_input 写入（单市场/多市场路径通用）；node_plan 读取
+    # 用于 filter_regulations_by_attributes()。未提供时 node_plan 会
+    # 用 resolve_product_attributes(category, None) 现算一份默认值兜底，
+    # 保持向后兼容（不会因为State里没有这个字段就崩溃或跳过过滤）。
+
+    attribute_source: Optional[Dict[str, str]]
+    # {属性名: "user_specified" | "category_default"}，供报告层展示
+    # "哪些属性是用户说的，哪些是系统按品类默认值猜的"，与
+    # plan_metadata.attribute_excluded_regulations 同属"兜底透明化"设计。
 
     # ── 第2层：规划结果（由规划节点写入）──
     regulation_list:         List[Dict]
@@ -246,3 +268,50 @@ class RegPilotState(TypedDict):
     sales_mode:                 Optional[str]
     certification_cost:         Optional[Dict[str, float]]
     regulation_authority_level: Optional[str]
+
+
+# ══════════════════════════════════════════════
+# OrchestratorState —— 多市场编排层专用状态，独立于 RegPilotState
+# 与现有六节点主流程解耦：编排层不修改、不复用 RegPilotState 的字段结构，
+# 每个市场分支内部完整跑一遍现有 main_graph，产出的完整 RegPilotState
+# 作为不透明字典存入 market_results，orchestrator层不裁剪、不重新解释
+# 其内部字段（node_compare 直接调用 build_report_summary_stats() 消费）。
+# ══════════════════════════════════════════════
+
+import operator
+from typing import Annotated
+
+
+def _last_write_wins(existing: Optional[str], new: Optional[str]) -> Optional[str]:
+    """
+    orchestrator_run_id 的归并规则：多个并行 Send 分支都会把相同的
+    run_id 写回状态（各分支从同一次 routing 计算里拿到的值本就相同），
+    这里用"新值非空则用新值，否则保留旧值"作为归并函数，纯粹是为了
+    满足 LangGraph 对并行写同一 channel 必须提供 reducer 的要求，
+    不代表这个字段真的有"多个不同候选值需要合并"的语义。
+    """
+    return new if new is not None else existing
+
+
+class OrchestratorState(TypedDict):
+    raw_user_input:        str
+    target_markets:         List[str]              # 标准化市场代码列表，如 ["EU", "US", "JP"]
+    product_category:       str
+    product_attributes:     Optional[Dict[str, Any]]
+    attribute_source:        Optional[Dict[str, str]]
+    needs_clarification:     Optional[bool]
+    clarification_reasons:   Optional[List[str]]
+    parse_missing_fields:    Optional[List[str]]
+
+    orchestrator_run_id:     Annotated[Optional[str], _last_write_wins]
+
+    # market_results / partial_failures 由并行的 run_market 分支各自写入
+    # 一部分，用 Annotated reducer 做"多分支结果合并"（LangGraph标准
+    # map-reduce/fan-in模式）：
+    #   market_results:   dict合并（operator.or_ 等价于 {**a, **b}）
+    #   partial_failures: 列表拼接（operator.add）
+    market_results:          Annotated[Dict[str, Dict[str, Any]], operator.or_]
+    partial_failures:        Annotated[List[Dict[str, Any]], operator.add]
+
+    comparison_summary:      Optional[Dict[str, Any]]
+    final_report:            Optional[str]

@@ -100,6 +100,76 @@
 #   （通过 get_product_keywords() 做别名归一化查表，见该函数文档）
 
 # ══════════════════════════════════════════════
+# 产品属性驱动 Schema（2026-07新增）
+# ══════════════════════════════════════════════
+# 设计原则：
+#   - status: active   → 当前已有法规条目通过 applies_when 引用该属性
+#   - status: reserved → 已登记但尚无法规条目引用，为未来品类扩展占位；
+#                         validate_config.py 会对"reserved属性被applies_when引用"
+#                         给出非致命警告（该属性无默认值配置，实际运行时恒为false）
+#   - 新增属性必须先在此登记，CATEGORY_DEFAULT_ATTRIBUTES 和 applies_when 引用
+#     未登记属性会被 validate_config.py 判为硬错误（拼写保护）
+PRODUCT_ATTRIBUTE_SCHEMA:
+  has_battery:
+    desc: "是否含可充电电池（触发电池安全/运输类法规，如UN38.3/IEC62133-2）"
+    status: active
+  battery_capacity_tier:
+    desc: "电池容量分级：100Wh是航空运输申报的关键阈值。当前无法规条目
+           以此作为适用性判断依据（IATA_PI965讲的是充电量而非容量阈值），
+           为未来预留判断维度，不参与任何 applies_when 过滤。"
+    status: active
+    values: [under_100wh, over_100wh]
+  has_wireless_charging:
+    desc: "是否含Qi/WPT无线充电模块"
+    status: active
+  has_bluetooth:
+    desc: "是否含蓝牙模块（耳机品类的核心触发属性，充电宝当前regulations未直接引用）"
+    status: reserved
+  has_wifi:
+    desc: "是否含WiFi模块（门锁/手表/路由器共用）"
+    status: reserved
+  has_cellular:
+    desc: "是否含独立蜂窝通信模块（非配对式，如eSIM/物理SIM，触发电信入网许可类法规）"
+    status: reserved
+  is_rf_high_power_emitter:
+    desc: "是否为较高功率RF发射设备（区别于蓝牙/NFC等低功率场景，如WiFi路由器）"
+    status: reserved
+  is_connected_device:
+    desc: "是否具备联网能力（触发网络安全类法规，如EU Cyber Resilience Act）"
+    status: reserved
+  processes_personal_data:
+    desc: "是否处理个人数据"
+    status: reserved
+  processes_biometric_data:
+    desc: "是否采集/处理生物识别数据（指纹/人脸/虹膜，智能门锁的关键区分属性）"
+    status: reserved
+  processes_health_data:
+    desc: "是否采集生理/健康数据（心率/血氧/睡眠），可能触碰医疗器械监管边界"
+    status: reserved
+  sold_via_major_platform:
+    desc: "是否通过亚马逊等主流电商平台销售。当前无法规以此作为适用性判断依据
+           （UL_2056无论渠道均强制，notes里的'亚马逊要求文档'是文档要求而非
+           适用性条件），仅作展示性信息预留，不参与 applies_when 过滤。"
+    status: reserved
+
+# 品类 → 默认属性集合。用户未显式指定的属性，用这里的默认值填补
+# （resolve_product_attributes() 消费）。当前只有充电宝有真实法规数据，
+# 其余4品类先注释占位，避免"看似已支持但无对应法规"的错觉。
+CATEGORY_DEFAULT_ATTRIBUTES:
+  "portable power bank":
+    has_battery: true
+    battery_capacity_tier: under_100wh
+    has_wireless_charging: false
+  # "wireless earbuds":      # 待该品类 regulations[] 补齐后启用
+  #   has_battery: true, has_bluetooth: true
+  # "smart door lock":       # 待该品类 regulations[] 补齐后启用
+  #   has_battery: true, has_wifi: true, processes_biometric_data: false
+  # "smart watch":           # 待该品类 regulations[] 补齐后启用
+  #   has_battery: true, has_bluetooth: true, processes_health_data: true
+  # "wifi router":           # 待该品类 regulations[] 补齐后启用
+  #   is_rf_high_power_emitter: true, is_connected_device: true
+
+# ══════════════════════════════════════════════
 # 第一级：核心市场（Tier 1）
 # ══════════════════════════════════════════════
 
@@ -184,8 +254,11 @@ EU:
     - id: EU_RED_2014_53
       name: "RED (EU) 2014/53/EU"
       category: "[产品专项]"
-      status: conditional
-      notes: "条件适用：仅当充电宝含无线充电（Qi/WPT）或蓝牙等无线发射/接收模块时适用；纯USB充电款不适用，安全要求由GPSR承接（与LVD情形相同）；2025年8月起对联网无线设备新增网络安全条款（Art.3(3)(d)(e)(f)）"
+      status: active
+      applies_when: ["has_wireless_charging"]
+      notes: "适用性已由 applies_when: has_wireless_charging 显式判定（原conditional状态取消）；
+              纯USB充电款不适用，安全要求由GPSR承接（与LVD情形相同）；2025年8月起对联网无线
+              设备新增网络安全条款（Art.3(3)(d)(e)(f)）"
       search_query: "RED 2014/53/EU Radio Equipment Directive wireless charging power bank EUR-Lex"
   seed_queries:
     - "Battery Regulation 2023/1542 portable power bank compliance EUR-Lex"
@@ -295,8 +368,10 @@ UK:
     - id: UK_RED_2017
       name: "UK Radio Equipment Regulations 2017 (SI 2017/1206)"
       category: "[产品专项]"
-      status: conditional
-      notes: "对应EU RED 2014/53/EU；同样仅当充电宝含无线充电/蓝牙模块时适用；2017年12月26日起生效"
+      status: active
+      applies_when: ["has_wireless_charging"]
+      notes: "对应EU RED 2014/53/EU；适用性已由 applies_when: has_wireless_charging 显式判定
+              （原conditional状态取消）；2017年12月26日起生效"
       search_query: "UK Radio Equipment Regulations 2017 SI 2017 1206 wireless power bank legislation.gov.uk"
   seed_queries:
     - "UKCA marking power bank requirements legislation UK"
@@ -452,8 +527,11 @@ AU:
     - id: AU_AS_NZS_4268
       name: "AS/NZS 4268:2017"
       category: "[产品专项]"
-      status: conditional
-      notes: "条件适用：短距射频设备（SRD）标准，覆盖蓝牙/无线充电等射频模块；仅当充电宝含此类模块时适用；由ACMA无线电频谱许可框架管辖（RCM标志覆盖范围内）"
+      status: active
+      applies_when: ["has_wireless_charging"]
+      notes: "适用性已由 applies_when: has_wireless_charging 显式判定（原conditional状态取消）；
+              短距射频设备（SRD）标准，覆盖蓝牙/无线充电等射频模块；由ACMA无线电频谱许可框架
+              管辖（RCM标志覆盖范围内）"
       search_query: "AS NZS 4268 short range devices wireless power bank Australia radiocommunications"
   seed_queries:
     - "RCM mark portable power bank Australia requirements"
@@ -551,8 +629,9 @@ IN:
       name: "WPC Type Approval (Wireless Planning & Coordination Wing)"
       name_zh: "WPC无线电规划协调委员会型式批准"
       category: "[产品专项]"
-      status: conditional
-      notes: "条件适用：如充电宝含无线充电模块须额外申请"
+      status: active
+      applies_when: ["has_wireless_charging"]
+      notes: "适用性已由 applies_when: has_wireless_charging 显式判定（原conditional状态取消）"
       search_query: "WPC type approval India wireless charging power bank Wireless Planning Coordination meity.gov.in"
     - id: IN_BIS_IS16046
       name: "BIS IS 16046 (Part 2):2018 / IEC 62133-2:2017"

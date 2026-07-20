@@ -1801,3 +1801,21 @@ class TestDualTrackRetrieval:
             if r.get("regulation_id") == "UN_TEST_STD" and r.get("is_anchor_source")
         ]
         assert len(anchor_items) == 1
+
+
+from src.nodes.node_report import classify_regulation
+
+class TestReportCategoryClassificationByRegulationId:
+    def test_regulation_id_match_overrides_name_mismatch(self):
+        """
+        标题/法规号字符串对不上，但 regulation_id 精确命中时，
+        必须走 regulation_id 分类，不得穿透到 LLM 兜底。
+        """
+        regulation_list = [{"id": "EU_RED_2014_53", "name": "RED (EU) 2014/53/EU",
+                             "category": "[产品专项]", "search_query": "..."}]
+        cat = classify_regulation(
+            name="Directive - 2022/2380 - EN - EUR-Lex",  # 标题/法规号均对不上
+            regulation_list=regulation_list,
+            regulation_id="EU_RED_2014_53",
+        )
+        assert cat == "安全认证"
