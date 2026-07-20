@@ -252,10 +252,18 @@ def classify_regulation(
     category_map: dict[str, str] | None = None,
     snippet: str = "",
     regulation_list: list[dict] | None = None,
+    regulation_id: str | None = None,
 ) -> str:
     """
-    四层分类逻辑（能用规则解决的不调 LLM，与 node_validate 设计原则一致）：
+    五层分类逻辑（原四层基础上新增最强信号层；能用规则解决的不调 LLM，与 node_validate 设计原则一致）：
 
+    第-1层（新增）：regulation_id 精确匹配 —— regulation_id 由 node_identify
+            写入后全程只读，是全流程里精度最高的身份信号；法规号去重合并后，
+            存活条目的标题可能变成合并候选里confidence更高的那条（如修订案
+            "Directive 2022/2380"替代原法规"2014/53"标题），此时标题/法规号
+            字符串匹配会失效，但 regulation_id 本身从未变过。此前分类逻辑
+            完全没用到这个字段，等于让"弱信号覆盖强信号"在分类层重演了一次
+            node_validate 早就修复过的同类问题。
     第零层：regulation_list 直接匹配 —— 从 State 的 regulation_list 里找名称
             匹配的条目，直接取其 category。零LLM、零关键词，最精准。
     第一层：YAML category_map 精准匹配（法规名全文 + 法规号间接匹配），
@@ -264,6 +272,15 @@ def classify_regulation(
     第三层：LLM 兜底，仅在前两层都失败时触发（典型场景：Commission work
             programme、Access2Markets 通用产品页等）。
     """
+    # ── 第-1层：regulation_id 精确匹配（最强信号，优先于一切字符串匹配）──
+    if regulation_id and regulation_list:
+        for reg in regulation_list:
+            if reg.get("id") == regulation_id:
+                cat = reg.get("category", "")
+                if cat:
+                    return _yaml_category_to_report_group(cat)
+                break  # 命中id但category为空，视为数据缺失，不当作分类失败继续找
+
     # ── 第零层：regulation_list 直接匹配 ──
     if regulation_list:
         name_lower = name.lower()
@@ -344,7 +361,8 @@ def group_by_category(
 
     for item in regulations:
         cat = classify_regulation(
-            item.get("name", ""), category_map, item.get("snippet", ""), regulation_list
+            item.get("name", ""), category_map, item.get("snippet", ""), regulation_list,
+            regulation_id=item.get("regulation_id"),
         )
         groups[cat].append(item)
 
@@ -1097,6 +1115,8 @@ def assemble_report(
     category_map: dict[str, str] | None = None,
     regulation_list: list[dict] | None = None,
     reflect_funnel: list | None = None,
+    product_attributes: dict | None = None,  # ← 新增
+    attribute_source: dict | None = None,  # ← 新增
 ) -> str:
     """
     将各部分内容组装为完整 Markdown 报告。
@@ -1176,6 +1196,17 @@ def assemble_report(
     if appendix_section:
         appendix_section = f"\n---\n\n{appendix_section}\n"
 
+    # ── 新增：属性透明展示（对应"兜底透明化"原则）──
+    attribute_summary_row = ""
+    if product_attributes:
+        default_attrs = [k for k, v in (attribute_source or {}).items() if v == "category_default"]
+        if default_attrs:
+            defaults_desc = "、".join(f"{k}={product_attributes.get(k)}" for k in default_attrs)
+            attribute_summary_row = (
+                f"| 产品属性确认（未提及部分采用品类默认值，如与实际产品不符请重新描述） "
+                f"| {defaults_desc} |\n"
+            )
+
     report = f"""# RegPilot 合规情报报告
 
 ---
@@ -1201,7 +1232,7 @@ def assemble_report(
 | 身份保护降级（核心法规relevance误判，已按人工核实上限封顶） | {"是，共 " + str(identity_protected_count) + " 条，见下方 🛡️ 标记" if identity_protected_count else "否"} |
 | 分数封顶（语言壁垒/解析失败，展示分非加权公式真实产出） | {"是，共 " + str(confidence_capped_count) + " 条，见下方 ⏫ 标记" if confidence_capped_count else "否"} |
 | 近似标题聚类合并（同域名标题变体，避免重复二次搜索） | {"是，共 " + str(title_dedup_merged_count) + " 条，详见第三部分「补全说明」🔗 标记" if title_dedup_merged_count else "否"} |
-
+{attribute_summary_row}
 ---
 
 ## 第二部分：法规清单
@@ -1299,6 +1330,8 @@ def node_report(state: RegPilotState) -> RegPilotState:
         category_map=category_map,
         regulation_list=regulation_list,
         reflect_funnel=reflect_funnel,
+        product_attributes=state.get("product_attributes"),  # ← 新增
+        attribute_source=state.get("attribute_source"),  # ← 新增
     )
 
     print(f"✅ 报告节点完成 — 报告共 {len(report)} 字符")

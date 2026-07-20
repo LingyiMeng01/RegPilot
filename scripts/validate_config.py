@@ -48,7 +48,24 @@ if _PROJECT_ROOT not in sys.path:
 from src.config_loader import CONFIG_PATH, CATEGORY_REGISTRY, get_known_url_anchors
 
 # 顶层特殊key，不是市场代码，遍历market时需要跳过
-_NON_MARKET_TOP_KEYS = {"CROSS_MARKET", "SEARCH_CONFIG", "RECENCY_MODEL_OVERRIDES", "PRODUCT_KEYWORDS"}
+_NON_MARKET_TOP_KEYS = {
+    "CROSS_MARKET", "SEARCH_CONFIG", "RECENCY_MODEL_OVERRIDES", "PRODUCT_KEYWORDS",
+    "PRODUCT_ATTRIBUTE_SCHEMA", "CATEGORY_DEFAULT_ATTRIBUTES",
+}
+
+
+def _collect_applies_when_attrs(condition) -> list[str]:
+    """从 applies_when 的任意一种支持结构里，提取被引用的属性名列表。"""
+    if isinstance(condition, list):
+        return list(condition)
+    if isinstance(condition, dict):
+        if "attr" in condition:
+            return [condition["attr"]]
+        if "any" in condition:
+            return list(condition["any"])
+        if "all" in condition:
+            return list(condition["all"])
+    return []
 
 
 def validate_markets_config() -> list[str]:
@@ -119,6 +136,46 @@ def validate_markets_config() -> list[str]:
             f"get_product_keywords() 将退化为子串包含匹配兜底（不是错误，建议对齐）"
         )
 
+    # ── 检查5：applies_when 引用的属性必须在 PRODUCT_ATTRIBUTE_SCHEMA 中注册 ──
+    # 硬错误（拼写保护）：与已知的 known_url_anchors id 冲突检测同级，
+    # 不区分 active/reserved——只要属性名不存在于schema，大概率是拼写错误。
+    attr_schema = all_config.get("PRODUCT_ATTRIBUTE_SCHEMA", {})
+    registered_attrs = set(attr_schema.keys())
+
+    for market_key, market_data in all_config.items():
+        if market_key in _NON_MARKET_TOP_KEYS or not isinstance(market_data, dict):
+            continue
+        items = market_data.get("regulations", []) + market_data.get("universal_requirements", [])
+        for reg in items:
+            condition = reg.get("applies_when")
+            if not condition:
+                continue
+            for attr in _collect_applies_when_attrs(condition):
+                if attr not in registered_attrs:
+                    issues.append(
+                        f"[{market_key}] 「{reg.get('name', '<unnamed>')}」applies_when 引用了"
+                        f"未注册属性「{attr}」，请先在 PRODUCT_ATTRIBUTE_SCHEMA 登记，"
+                        f"否则可能是拼写错误导致该条件永远判定失败"
+                    )
+
+    # ── 检查6：CATEGORY_DEFAULT_ATTRIBUTES 的属性名/枚举值合法性 ──
+    for cat, attrs in all_config.get("CATEGORY_DEFAULT_ATTRIBUTES", {}).items():
+        if not isinstance(attrs, dict):
+            continue
+        for attr, value in attrs.items():
+            if attr not in registered_attrs:
+                issues.append(
+                    f"[CATEGORY_DEFAULT_ATTRIBUTES/{cat}] 属性「{attr}」未在 "
+                    f"PRODUCT_ATTRIBUTE_SCHEMA 中注册"
+                )
+                continue
+            values_enum = attr_schema[attr].get("values")
+            if values_enum and value not in values_enum:
+                issues.append(
+                    f"[CATEGORY_DEFAULT_ATTRIBUTES/{cat}] 属性「{attr}」取值「{value}」"
+                    f"不在允许的枚举范围 {values_enum} 内"
+                )
+
     # ── 复用已有校验：known_url_anchors 跨market重复定义同一id ──
     # get_known_url_anchors() 内部本身就会读取整份 markets.yaml 并在冲突时抛
     # ValueError，这里只是把它接入统一的"issues列表"返回形态，不重新实现判断逻辑。
@@ -130,8 +187,46 @@ def validate_markets_config() -> list[str]:
     return issues
 
 
+def get_reserved_attribute_warnings() -> list[str]:
+    """
+    非硬错误：applies_when 引用了 status=reserved 的属性——该属性尚无任何
+    品类的默认值配置，实际运行时 product_attributes 里大概率不存在这个key，
+    等价于恒为False，该条件永远不会判定为true。不计入 issues（不影响CI退出码），
+    仅供人工巡查是否为"提前占位但忘记同步补默认值"的疏漏。
+    """
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        all_config = yaml.safe_load(f)
+    attr_schema = all_config.get("PRODUCT_ATTRIBUTE_SCHEMA", {})
+    reserved_attrs = {k for k, v in attr_schema.items() if v.get("status") == "reserved"}
+
+    warnings = []
+    for market_key, market_data in all_config.items():
+        if market_key in _NON_MARKET_TOP_KEYS or not isinstance(market_data, dict):
+            continue
+        items = market_data.get("regulations", []) + market_data.get("universal_requirements", [])
+        for reg in items:
+            condition = reg.get("applies_when")
+            if not condition:
+                continue
+            hit = reserved_attrs & set(_collect_applies_when_attrs(condition))
+            if hit:
+                warnings.append(
+                    f"[{market_key}] 「{reg.get('name', '<unnamed>')}」applies_when 引用了 "
+                    f"reserved 状态属性 {hit}，该属性尚无品类默认值配置，实际运行时永远不会判定为true"
+                )
+    return warnings
+
+
 def main() -> int:
     issues = validate_markets_config()
+    reserved_warnings = get_reserved_attribute_warnings()
+
+    if reserved_warnings:
+        print(f"⚠️  {len(reserved_warnings)} 条 reserved 属性占位提醒（不影响退出码）：\n")
+        for w in reserved_warnings:
+            print(f"  - {w}")
+        print()
+
     if not issues:
         print("✅ markets.yaml 配置完整性校验通过，未发现跨字段依赖问题。")
         return 0

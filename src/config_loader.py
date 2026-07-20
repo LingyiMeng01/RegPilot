@@ -23,7 +23,10 @@ CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "config", "markets.y
 # 分别硬编码了几乎相同的元组，新增第5个顶层特殊 key 时很容易漏改其中一处
 # （PRODUCT_KEYWORDS 曾经就是先加进 yaml、后来才发现漏了某处排除的真实案例）。
 # 新增顶层特殊 key（如未来的 PRODUCT_PARAMS_SCHEMA）时，只改这一处。
-_NON_MARKET_TOP_LEVEL_KEYS = ("CROSS_MARKET", "SEARCH_CONFIG", "RECENCY_MODEL_OVERRIDES", "PRODUCT_KEYWORDS")
+_NON_MARKET_TOP_LEVEL_KEYS = (
+    "CROSS_MARKET", "SEARCH_CONFIG", "RECENCY_MODEL_OVERRIDES", "PRODUCT_KEYWORDS",
+    "PRODUCT_ATTRIBUTE_SCHEMA", "CATEGORY_DEFAULT_ATTRIBUTES",  # ← 新增
+)
 
 # 中文市场名 → yaml 市场代码映射
 MARKET_NAME_MAP = {
@@ -589,6 +592,7 @@ def get_regulation_dicts(market_config: dict) -> list[dict]:
             "name_zh": reg.get("name_zh", None),
             "search_query": reg.get("search_query", name),
             "category": reg.get("category", "其他"),
+            "applies_when": reg.get("applies_when", None),   # ← 新增：属性驱动过滤依据
         })
 
     # ── universal_requirements：与 get_regulation_names 保持覆盖范围一致 ──
@@ -604,6 +608,7 @@ def get_regulation_dicts(market_config: dict) -> list[dict]:
             "search_query": req.get("search_query", name),
             "category": req.get("category", "基础要求"),  # 兜底值与主法规不同，便于区分
             "is_cross_market": req.get("is_cross_market", False),  # ← 新增：标准类域名切换依据
+            "applies_when": req.get("applies_when", None),  # ← 新增（通常不会用到，透传保持一致）
         })
 
     return result
@@ -905,3 +910,108 @@ def get_llm_category_candidates() -> list[dict]:
         {"canonical": canonical, "name_zh": info["name_zh"]}
         for canonical, info in CATEGORY_REGISTRY.items()
     ]
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ── 产品属性驱动过滤（2026-07新增）──
+#
+# 设计原则：applies_when 缺失 = 无条件适用（向后兼容，绝大多数条目不用改）。
+# 条件结构不识别/异常时，保守放行（不因结构错误静默排除法规）——
+# 与"方向C：宁可漏判'未覆盖'，不可误判'已覆盖'"是同一条哲学在过滤层的延伸：
+# 排除一条真实适用的法规，比多展示一条实际不适用的法规危害更大。
+# ══════════════════════════════════════════════════════════════════════
+
+def get_product_attribute_schema() -> dict:
+    """读取 PRODUCT_ATTRIBUTE_SCHEMA，供输入解析节点做属性合法性/枚举校验、
+    以及 prompt 生成候选集使用。"""
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        all_config = yaml.safe_load(f)
+    return all_config.get("PRODUCT_ATTRIBUTE_SCHEMA", {})
+
+
+def get_category_default_attributes(category_canonical: str) -> dict:
+    """读取指定品类（canonical key）的默认属性集合，未登记的品类返回空字典
+    （诚实兜底：不是"该品类无属性"，而是"该品类尚未接入属性驱动过滤"）。"""
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        all_config = yaml.safe_load(f)
+    return dict(all_config.get("CATEGORY_DEFAULT_ATTRIBUTES", {}).get(category_canonical, {}))
+
+
+def resolve_product_attributes(
+    category_input: str,
+    user_provided_attrs: dict | None = None,
+) -> tuple[dict, dict]:
+    """
+    合并"品类默认属性"与"用户显式指定属性"，用户输入优先覆盖默认值。
+
+    返回 (final_attributes, attribute_source)：
+        final_attributes  — 本次运行最终生效的属性字典
+        attribute_source  — {属性名: "user_specified" | "category_default"}，
+                             只记录最终字典里出现的属性各自的来源，供报告层
+                             诚实展示"哪些是用户说的，哪些是系统猜的默认值"
+                             （对应"兜底透明化"原则，与 attribute_excluded_regulations
+                             /skipped_regulation_queries 是同一模式）。
+
+    category_input 可以是中文标准名/canonical英文名/常见别名（复用
+    resolve_category_alias 做归一化），找不到归一化结果时原样当作 canonical
+    尝试查表（查不到则 defaults 为空字典，不报错）。
+    """
+    resolved = resolve_category_alias(category_input)
+    canonical = resolved[0] if resolved else category_input
+    defaults = get_category_default_attributes(canonical)
+    user_attrs = user_provided_attrs or {}
+
+    final = dict(defaults)
+    source = {k: "category_default" for k in defaults}
+    for k, v in user_attrs.items():
+        if v is None:
+            continue
+        final[k] = v
+        source[k] = "user_specified"
+    return final, source
+
+
+def _attribute_condition_matches(condition, product_attributes: dict) -> bool:
+    """
+    判定单条 applies_when 条件是否命中。支持三种结构：
+        ["attr1", "attr2"]                          → OR简写：命中任一truthy属性即适用
+        {"attr": "battery_capacity_tier", "equals": "over_100wh"}  → 枚举精确匹配
+        {"any": [...]} / {"all": [...]}             → 显式OR/AND（预留扩展，当前无引用）
+
+    未知/异常结构 → 保守放行（True），不因配置结构错误静默排除法规。
+    """
+    if isinstance(condition, list):
+        return any(bool(product_attributes.get(attr)) for attr in condition)
+    if isinstance(condition, dict):
+        if "attr" in condition and "equals" in condition:
+            return product_attributes.get(condition["attr"]) == condition["equals"]
+        if "any" in condition:
+            return any(bool(product_attributes.get(attr)) for attr in condition["any"])
+        if "all" in condition:
+            return all(bool(product_attributes.get(attr)) for attr in condition["all"])
+    return True
+
+
+def filter_regulations_by_attributes(
+    regulation_dicts: list[dict],
+    product_attributes: dict,
+) -> tuple[list[dict], list[dict]]:
+    """
+    纯函数：输入 get_regulation_dicts() 的输出 + 属性字典，
+    输出 (applicable, excluded) 两个列表。
+
+    applies_when 缺失/为空 = 无条件适用，直接进 applicable，
+    不调用 _attribute_condition_matches（省一次判断，也更清晰体现
+    "缺失=无条件"这条向后兼容承诺不依赖判定函数的具体实现）。
+    """
+    applicable, excluded = [], []
+    for reg in regulation_dicts:
+        condition = reg.get("applies_when")
+        if not condition:
+            applicable.append(reg)
+            continue
+        if _attribute_condition_matches(condition, product_attributes):
+            applicable.append(reg)
+        else:
+            excluded.append(reg)
+    return applicable, excluded

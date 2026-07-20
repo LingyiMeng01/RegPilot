@@ -10,7 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from src.llm_client import reset_call_log
 from src.utils.llm_audit import reset_audit_sample_state
-from src.config_loader import get_market_slug, get_category_slug
+from src.config_loader import get_market_slug, get_category_slug, CODE_TO_MARKET_NAME_MAP  # ← 新增 CODE_TO_MARKET_NAME_MAP
+from src.orchestrator_graph import orchestrator_graph  # ← 新增
 from src.graph import parse_graph  # ← 新增：解析 graph 单独导入，先于 run_id 构建调用
 
 MAX_CLARIFICATION_ROUNDS = 3  # ← 新增：最大追问轮数，超过则终止并提示人工介入
@@ -22,7 +23,7 @@ def _get_next_user_turn(turn_idx: int) -> str:
     真实接入 CLI/前端时，只替换这个函数的实现（比如改成 input() 或读取前端请求），
     resolve_user_input() 的循环控制逻辑不需要改动。
     """
-    simulated_turns = ["我们想出口一批产品", "power bank", "卖到沙特"]
+    simulated_turns = ["我们想出口一批产品", "带无线充电的power bank", "卖到欧盟和美国"]
     if turn_idx >= len(simulated_turns):
         raise IndexError("模拟输入已耗尽")
     return simulated_turns[turn_idx]
@@ -151,9 +152,15 @@ def _build_run_id(market: str, category: str) -> str:
 def main():
     # ── 先跑输入解析（独立 parse_graph），拿到标准化市场/品类后再构建 run_id ──
     parse_result = resolve_user_input()
+
+    # ← 改动：node_parse_input 现在写入 target_markets（列表），
+    #   单市场主流程显式取第一个，并把市场代码转回中文名（保持报告展示质量
+    #   与此前一致，load_market_config也同时兼容中文名/代码两种输入）。
+    market_code = parse_result["target_markets"][0]
     initial_state = {
-        "target_market": parse_result["target_market"],
+        "target_market": CODE_TO_MARKET_NAME_MAP.get(market_code, market_code),
         "product_category": parse_result["product_category"],
+        "product_attributes": parse_result.get("product_attributes"),  # ← 新增
     }
 
     run_id = _build_run_id(initial_state["target_market"], initial_state["product_category"])
@@ -211,5 +218,41 @@ def main():
     logger.info(f"✅ State 快照已保存至：{snapshot_path}")
 
 
+def main_orchestrator():
+    """
+    多市场（或单市场，二者统一走同一路径）编排入口。
+
+    与 main() 的区别：main() 直接调用单市场 main_graph，适合已确定只处理
+    一个市场的场景；main_orchestrator() 面向"用户输入可能提到1个或多个
+    市场"的场景，市场数量的判断、并行调度均由 orchestrator_graph 内部完成，
+    调用方不需要预先知道会跑几个市场。
+
+    多轮追问逻辑与 resolve_user_input() 同构（复用 MAX_CLARIFICATION_ROUNDS/
+    _get_next_user_turn()），因为 orchestrator_graph 的 parse 节点与单市场
+    parse_graph 用的是同一个 node_parse_input，行为一致。
+    """
+    accumulated_input = ""
+    for turn_idx in range(MAX_CLARIFICATION_ROUNDS):
+        next_turn = _get_next_user_turn(turn_idx)
+        accumulated_input = f"{accumulated_input} {next_turn}".strip()
+
+        result = orchestrator_graph.invoke({"raw_user_input": accumulated_input})
+
+        if not result.get("needs_clarification"):
+            print("\n" + "=" * 50)
+            print("📊 RegPilot 多市场编排报告")
+            print("=" * 50)
+            print(result.get("final_report", "（无报告内容，请检查 orchestrator_run_id 对应目录）"))
+            return
+
+        for reason in result.get("clarification_reasons", []):
+            print(f"❓ {reason}")
+
+    raise RuntimeError(
+        f"⚠️ 已追问 {MAX_CLARIFICATION_ROUNDS} 轮仍未解析出有效市场/品类，建议人工介入。"
+    )
+
+
 if __name__ == "__main__":
-    main()
+    # main()                  # 单市场直接调用主流程（保留原有行为，一次只处理一个市场）
+    main_orchestrator()        # 多市场编排入口（本次新增），单/多市场输入均可，二选一运行

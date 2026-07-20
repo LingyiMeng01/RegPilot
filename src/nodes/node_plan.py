@@ -15,6 +15,8 @@ from src.llm_client import ask_regpilot
 from src.config_loader import (
     load_market_config, get_regulation_dicts,
     get_seed_queries, get_regulation_query_coverage,
+    resolve_product_attributes, filter_regulations_by_attributes,
+    CODE_TO_MARKET_NAME_MAP,  # ← 新增：仅用于展示层归一化（详见下方 market 变量注释）
 )
 
 # ── 开关：是否启用 LLM 优先级分析 ──
@@ -60,9 +62,18 @@ PLAN_PROMPT_TEMPLATE = """
 """
 
 
-def _build_category_map(market_config: dict) -> dict[str, str]:
+def _build_category_map(regulation_dicts: list[dict]) -> dict[str, str]:
     """
-    从 markets.yaml 的 regulations 列表构建「法规名 → 分类」映射字典。
+    从「已完成属性过滤的」法规清单构建「法规名 → 分类」映射字典。
+
+    2026-07 修正：此前直接读 market_config.get("regulations", [])（未经属性
+    过滤的原始 yaml 清单），会导致被 applies_when 排除的法规（如充电宝品类
+    不含无线充电时的 EU_RED_2014_53）依然出现在分类映射里——虽然这类法规
+    实际不会被检索到、不会进入报告，不构成错误结果，但属于"存在但用不到"
+    的冗余数据，且与 keyword_regulation_map（已经是用过滤后清单构建）的
+    口径不一致，容易在后续做"属性过滤覆盖率"之类统计时被误用。
+    改为消费 filter_regulations_by_attributes() 之后的 regulation_dicts，
+    与 keyword_regulation_map 保持同一份数据源。
 
     用途：供 node_report 做分类时优先查询，替代纯关键词匹配，
          从根源上解决 EPR 误匹配 Entrepreneurship 这类子字符串 bug。
@@ -71,9 +82,9 @@ def _build_category_map(market_config: dict) -> dict[str, str]:
       - V2 支持多市场时，可合并多个市场的 category_map，key 冲突时以主市场优先
     """
     category_map: dict[str, str] = {}
-    for reg in market_config.get("regulations", []):
-        name     = reg.get("name", "").strip()
-        category = reg.get("category", "").strip()
+    for reg in regulation_dicts:
+        name     = (reg.get("name") or "").strip()
+        category = (reg.get("category") or "").strip()
         if name and category:
             category_map[name] = category
     return category_map
@@ -109,25 +120,81 @@ def _build_keyword_regulation_map(regulation_dicts: list[dict], regulation_queri
 def node_plan(state: RegPilotState) -> RegPilotState:
     """
     规划节点
-    读取：target_market, product_category
-    写入：regulation_list, search_keywords, plan_metadata, regulation_category_map
+    读取：target_market, product_category, product_attributes（可选）
+    写入：regulation_list, search_keywords, keyword_regulation_map,
+          regulation_category_map, product_attributes, plan_metadata
     """
 
-    market   = state["target_market"]
+    # ── market 变量：仅用于本节点自身的日志/LLM prompt 展示，不影响配置读取 ──
+    # load_market_config() 内部已经用 MARKET_NAME_MAP 自行归一化（中文名/
+    # 市场代码/任意大小写均可正确解析，见该函数实现），所以这里不需要、
+    # 也不应该为了"读对配置"这件事再做一次转换——直接把 state["target_market"]
+    # 原样传给它即可。
+    #
+    # 这里单独转一次只是为了让本节点打印的日志和喂给 LLM 的 prompt 里，
+    # 市场名称显示为中文（如"欧盟"）而不是代码（如"EU"），纯展示优化；
+    # 即使不转换，功能也不会出错，只是日志/prompt 好看程度打折。
+    # 按项目现有实际调用路径（main.py / market_branch_worker.py），
+    # state["target_market"] 传进来的本来就已经是中文名，这里的转换
+    # 大多数时候是原样返回，只在有调用方传了代码时才真正生效。
+    market   = CODE_TO_MARKET_NAME_MAP.get(state["target_market"], state["target_market"])
     category = state["product_category"]
 
     print(f"⏳ 规划节点：正在加载「{market}」市场配置...")
 
     # ── 第一步：从 yaml 读取权威配置（不依赖 LLM）──
-    market_config = load_market_config(market)
+    # 注意：这里传的是 state["target_market"] 原始值，不是上面转换后的 market
+    # 变量——两者对 load_market_config() 而言效果一致（它自己会归一化），
+    # 但传原始值更直接，避免让读者误以为「必须先转换成中文名才能传给它」。
+    market_config = load_market_config(state["target_market"])
     regulation_dicts = get_regulation_dicts(market_config)  # 新增：组装完整 Dict，供写入 State
     seed_queries = get_seed_queries(market_config)
 
     # ── 方向C：只为"seed_queries覆盖不到"的法规生成专项搜索词 ──
     # 已覆盖的法规记录进 skipped_regulations，写入 plan_metadata 做透明化日志
     coverage = get_regulation_query_coverage(market_config)
-    regulation_queries = coverage["uncovered_queries"]
-    skipped_regulations = coverage["skipped"]
+    all_uncovered_queries = coverage["uncovered_queries"]
+    all_skipped_regulations = coverage["skipped"]
+
+    # ══════════════════════════════════════════════
+    # 属性驱动过滤（2026-07新增）
+    # ══════════════════════════════════════════════
+    # product_attributes 优先读取上游（node_parse_input / 编排层）已解析好的值；
+    # 未提供时（如直接单独调用 node_plan 做单元测试、或任何跳过 node_parse_input
+    # 的调用路径）退化为按品类默认值现算，保持向后兼容，不会因为 State 里
+    # 没有这个字段就崩溃或跳过过滤。
+    #
+    # 2026-07 修正：无论走哪个分支，最终生效的 product_attributes 都会随
+    # return 写回 State（见函数末尾）——此前兜底分支算出的值只在本函数
+    # 局部使用，不回写 State，导致"跳过 node_parse_input 直接调用
+    # main_graph"这条路径下，报告层的属性透明展示会静默拿到 None。
+    product_attributes = state.get("product_attributes")
+    attribute_source = state.get("attribute_source")
+    if product_attributes is None:
+        product_attributes, attribute_source = resolve_product_attributes(category, None)
+
+    applicable_regs, attribute_excluded_regs = filter_regulations_by_attributes(
+        regulation_dicts, product_attributes
+    )
+
+    # 只保留"适用法规"各自的 search_query，从 coverage 结果里同步剔除——
+    # 否则被属性排除的法规仍会走"是否被seed覆盖"判断并生成检索词，
+    # 属性过滤形同虚设。被属性排除的法规，其 search_query 既不进
+    # regulation_queries（需要检索）也不进 skipped_regulations（已被seed覆盖），
+    # 因为这是第三种性质不同的排除原因——不是"不需要专项词"，而是
+    # "这条法规本身就不适用这个产品"，单独记入 attribute_excluded_regulations，
+    # 不与 skipped_regulation_queries 混淆。
+    applicable_queries = {r["search_query"] for r in applicable_regs if r.get("search_query")}
+    regulation_queries = [q for q in all_uncovered_queries if q in applicable_queries]
+    skipped_regulations = [s for s in all_skipped_regulations if s["search_query"] in applicable_queries]
+
+    regulation_dicts = applicable_regs  # ← 后续分类映射/身份映射全部基于过滤后的清单
+
+    if attribute_excluded_regs:
+        print(f"⏭️  属性过滤：{len(attribute_excluded_regs)} 条法规因产品属性不满足 "
+              f"applies_when 条件被排除（"
+              f"{'、'.join(r['name'] for r in attribute_excluded_regs[:3])}"
+              f"{'等' if len(attribute_excluded_regs) > 3 else ''}）")
 
     all_queries = list(dict.fromkeys(seed_queries + regulation_queries))
 
@@ -138,7 +205,9 @@ def node_plan(state: RegPilotState) -> RegPilotState:
         print(f"⚠️  {market} 属于第三级监控市场，{risk_note}")
 
     # ── 构建法规分类映射，写入 State 供 node_report 使用 ──
-    regulation_category_map = _build_category_map(market_config)
+    # 消费过滤后的 regulation_dicts（与 keyword_regulation_map 同一数据源，
+    # 不再包含被属性过滤排除的法规，详见 _build_category_map 文档字符串）
+    regulation_category_map = _build_category_map(regulation_dicts)
 
     # ── 构建「专项搜索词 → regulation_id」映射，写入 State 供 node_identify 使用 ──
     keyword_regulation_map = _build_keyword_regulation_map(regulation_dicts, regulation_queries)
@@ -213,10 +282,16 @@ def node_plan(state: RegPilotState) -> RegPilotState:
         "search_keywords":         all_queries,           # ← 改动点：从 seed_queries 改为 all_queries
         "keyword_regulation_map":  keyword_regulation_map,  # ← 新增：身份解析重构
         "regulation_category_map": regulation_category_map,
+        "product_attributes":      product_attributes,      # ← 新增：确保兜底计算的值也回写 State
+        "attribute_source":        attribute_source,         # ← 新增：同上，兜底场景下均为 category_default
         "plan_metadata": {
             "tier":              tier,
             "priority_analysis": priority_analysis,
             "official_sources":  market_config.get("official_sources", []),
             "skipped_regulation_queries": skipped_regulations,  # ← 新增：方向C透明化日志
+            "attribute_excluded_regulations": [  # ← 新增
+                {"name": r["name"], "search_query": r.get("search_query"), "applies_when": r.get("applies_when")}
+                for r in attribute_excluded_regs
+            ],
         },
     }
