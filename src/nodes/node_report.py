@@ -41,6 +41,7 @@ from src.utils.report_summary_utils import (
     build_report_summary_stats,
     categorize_active_regulations,
 )
+from src.nodes.node_deep_dive import NO_DATA_PLACEHOLDER as _DD_NO_DATA
 
 
 # ══════════════════════════════════════════════
@@ -369,13 +370,69 @@ def group_by_category(
     return {cat: items for cat, items in groups.items() if items}
 
 
+def _render_deep_dive_block(dd: dict) -> str:
+    """
+    渲染单条法规的深挖信息区块（第二部分正文条目内嵌，非独立分组）。
+
+    定位：deep_dive_results 是独立于评分体系之外的补充信息层，这里只做
+    展示，不影响 status/confidence/normal-attention分组——否决权边界与
+    node_deep_dive.py 保持一致。
+
+    sufficiency_status 三态分别处理：
+        skipped_low_priority → 说明跳过原因（不展示空的测试项/流程字段）
+        sufficient           → 完整展示结构化findings
+        insufficient_capped  → 展示已收集到的部分信息（可能为占位值）+ 追加提示
+
+    2026-08 起（HITL机制迁移）：node_deep_dive.py 不再产出任何 hitl_*
+    字段，原三态互斥展示（已澄清✅/待人工核实🔶/需要澄清🚩）及其
+    _render_hitl_note() 辅助函数已删除。disputed_suppressed 分支本身
+    （下方"该法规适用性本身存在已知争议"提示）保留不变——这条提示的
+    触发条件（法规仍处于未被数值阈值确认的disputed状态）没有变化，
+    只是不再额外叠加HITL确认状态展示。
+    """
+    status = dd.get("sufficiency_status")
+    lines = ["", "- 🔍 **深挖信息（测试项/认证流程）**："]
+
+    if status == "skipped_low_priority":
+        reason = dd.get("skip_reason") or "该法规暂不满足深挖前提条件"
+        lines.append(f"  - 暂未深挖：{reason}")
+        return "\n".join(lines)
+
+    if status == "disputed_suppressed":
+        lines.append(
+            "  - ⚠️ 已搜集到相关信息，但该法规适用性本身存在已知争议，"
+            "系统不生成确定性的测试项/流程结论，避免误导——建议先确认该法规是否真正适用"
+        )
+        return "\n".join(lines)
+
+    test_items = dd.get("test_items")
+    if test_items:
+        lines.append(f"  - 测试项：{'、'.join(test_items)}")
+    if dd.get("certification_process"):
+        lines.append(f"  - 认证流程：{dd['certification_process']}")
+    if dd.get("responsible_party_note"):
+        lines.append(f"  - 责任人/申请主体：{dd['responsible_party_note']}")
+    lines.append(f"  - 预估周期：{dd.get('estimated_timeline_range', _DD_NO_DATA)}")
+    lines.append(f"  - 预估费用：{dd.get('estimated_cost_range', _DD_NO_DATA)}")
+
+    if status == "insufficient_capped":
+        lines.append(
+            "  - ⚠️ 以上信息可能不完整（系统多轮检索仍未收集到充分依据），"
+            "建议直接联系认证机构确认"
+        )
+
+    return "\n".join(lines)
+
+
 # ══════════════════════════════════════════════
 # 渲染函数：法规条目 / 法规清单区块
 # ══════════════════════════════════════════════
 
 # ── 修改后 ──
-def render_regulation_item(item: RegulationItem) -> str:
-    """将单条 RegulationItem 渲染为 Markdown：名称、机构、可信度、原文链接、各类风险提示。"""
+def render_regulation_item(item: RegulationItem, deep_dive_results: dict | None = None) -> str:
+    """将单条 RegulationItem 渲染为 Markdown：名称、机构、可信度、原文链接、各类风险提示。
+    deep_dive_results 若传入且该条目 regulation_id 命中，追加深挖信息区块。
+    """
     name = item.get("name", "未知")
     authority = item.get("authority", "未知机构")
     url = item.get("source_url", "")
@@ -520,6 +577,11 @@ def render_regulation_item(item: RegulationItem) -> str:
             f"原因：{reason_text}，**不代表加权公式的真实产出**，请勿直接按分数判断权威性"
         )
 
+    # ← 新增
+    dd = (deep_dive_results or {}).get(item.get("regulation_id"))
+    if dd:
+        lines.append(_render_deep_dive_block(dd))
+
     return "\n".join(lines)
 
 
@@ -527,6 +589,7 @@ def render_regulation_section(
     regulations: list[RegulationItem],
     category_map: dict[str, str] | None = None,
     regulation_list: list[dict] | None = None,
+    deep_dive_results: dict | None = None,   # ← 新增
 ) -> str:
     """渲染完整的法规清单部分（第二部分），按类别分组，每个类别下列出所有条目。"""
     groups = group_by_category(regulations, category_map, regulation_list)
@@ -535,7 +598,7 @@ def render_regulation_section(
     for category, items in groups.items():
         sections.append(f"### {category}")
         for item in items:
-            sections.append(render_regulation_item(item))
+            sections.append(render_regulation_item(item, deep_dive_results=deep_dive_results))  # ← 改动
             sections.append("")
 
     return "\n".join(sections)
@@ -1102,6 +1165,53 @@ def generate_action_suggestions(
 
 
 # ══════════════════════════════════════════════
+# 法规优先级参考（2026-08新增）
+# ══════════════════════════════════════════════
+# 展示 node_plan.py 用确定性加权公式（src/utils/priority_scoring.py）算出的
+# priority_score / priority_note——替代此前 node_plan 内部一次独立LLM排序
+# 调用（PLAN_PROMPT_TEMPLATE 任务2），该调用产出的 priority_analysis 从未
+# 被本文件消费，属于已清理的技术债（详见《检索与规划架构技术文档》§2.4）。
+# 现在 regulation_list 里每条已经带 priority_score/priority_note 且已按
+# 分数降序排列，本函数只负责截断展示前 top_n 条，不重新排序、不引入LLM。
+
+def render_priority_reference(regulation_list: list[dict] | None, top_n: int = 5) -> str:
+    """
+    渲染"法规优先级参考"小节。
+
+    数据源说明（务必注意，避免与本文件其余渲染函数的数据源混淆）：
+    这里读的是 node_plan.py 产出的原始法规配置字典列表（yaml条目 + 打分
+    字段，如 id/name/status/priority_score/priority_note），不是
+    render_regulation_section() 等函数消费的 RegulationItem（经过
+    validate/reflect 之后的检索结果条目，字段集合完全不同）。两张表按
+    regulation_id 存在对应关系，但不是同一份数据，不要在这里尝试拿
+    RegulationItem 的字段（如 confidence/source_url）。
+
+    向后兼容：regulation_list 为空、或其中条目不带 priority_score 字段
+    （例如读取的是本次改动之前生成的旧 State 快照，或直接单独调用
+    node_plan 做单元测试时跳过了打分步骤）时返回空字符串，调用方直接
+    跳过该小节，不展示任何占位表格或报错。
+    """
+    if not regulation_list:
+        return ""
+    scored = [r for r in regulation_list if r.get("priority_score") is not None]
+    if not scored:
+        return ""
+
+    lines = [
+        "### 法规优先级参考（确定性打分，非最终结论）\n",
+        "> 排序依据：法规强制性、生效紧迫度、市场层级、销售上下文四维加权，"
+        "全程规则计算，不经 LLM 判断；权重为占位值，会随真实运行数据陆续校准。"
+        "此排序仅供参考处理优先顺序，不改变下方第二部分任何条目的可信度分组。\n",
+    ]
+    for reg in scored[:top_n]:
+        lines.append(
+            f"- **{reg.get('name', '（未命名法规）')}**"
+            f"（优先级分数={reg['priority_score']}）：{reg.get('priority_note', '')}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+# ══════════════════════════════════════════════
 # 报告组装
 # ══════════════════════════════════════════════
 
@@ -1117,6 +1227,17 @@ def assemble_report(
     reflect_funnel: list | None = None,
     product_attributes: dict | None = None,  # ← 新增
     attribute_source: dict | None = None,  # ← 新增
+    attribute_excluded_regulations: list[dict] | None = None,  # ← 新增（2026-07）
+    # plan_metadata.attribute_excluded_regulations 透传：因产品属性不满足
+    # applies_when 条件而未被主动检索的法规清单，与 attribute_summary_row
+    # 是同一个"兜底透明化"设计的两个半面——前者说明"哪些属性是猜的"，
+    # 这里说明"哪些法规因为这些属性判断被跳过了"。此前该字段只写入 State
+    # 未被任何展示逻辑消费，违反"数据层产出的信号必须在展示层可见"原则，
+    # 详见《过滤架构技术文档》§4 核心原则5。
+    unmapped_user_context: str | None = None,                              # ← 新增（2026-08）
+    disputed_threshold_excluded_regulations: list[dict] | None = None,      # ← 新增（2026-08）
+    disputed_threshold_confirmed_regulations: list[dict] | None = None,     # ← 新增（2026-08）
+    deep_dive_results: dict | None = None,  # ← 新增
 ) -> str:
     """
     将各部分内容组装为完整 Markdown 报告。
@@ -1138,7 +1259,7 @@ def assemble_report(
 
     # 概览表全部数字统一从这里取，禁止在本函数任何其他位置再对 regulations/
     # reflect_log 做独立 count —— 这是问题5/6/7 的根本解法落地
-    stats = build_report_summary_stats(regulations, reflect_log)
+    stats = build_report_summary_stats(regulations, reflect_log, deep_dive_results=deep_dive_results)  # ← 改动
 
     expired_count = stats["expired_count"]
     review_count = stats["review_count"]
@@ -1158,13 +1279,20 @@ def assemble_report(
     normal_count = stats["normal_count"]
     attention_count = stats["attention_count"]
     active_total = stats["active_total"]
+    deep_dive_completed_count = stats["deep_dive_completed_count"]
+
+    # 法规优先级参考小节（见 render_priority_reference() 文档字符串）——
+    # 数据源是 regulation_list（node_plan 产出的原始配置字典+打分字段），
+    # 与下方 section2 的数据源（RegulationItem）不是同一张表。
+    priority_section = render_priority_reference(regulation_list)
 
     # ══════════════════════════════════════════════
     # section2 按优先级渲染四段
     # 顺序：✅正常 → 📘标准释义来源 → ⚠️建议核实 → 🔴强制保留
     # （越往下越需要用户警惕，符合报告"从可信到存疑"的阅读顺序）
     # ══════════════════════════════════════════════
-    section2 = render_regulation_section(normal_regs, category_map, regulation_list)
+    section2 = render_regulation_section(normal_regs, category_map, regulation_list,
+                                         deep_dive_results=deep_dive_results)
 
     if standard_interpretation_regs:
         section2 += "\n\n### 📘 标准释义来源（非官方原文）\n\n"
@@ -1174,12 +1302,14 @@ def assemble_report(
             "可用于确认标准编号、适用范围与现行版本信息，但**不能替代官方原文**，"
             "正式认证请通过 IEC Webstore / UNECE 官方渠道获取原文。\n\n"
         )
-        section2 += render_regulation_section(standard_interpretation_regs, category_map, regulation_list)
+        section2 += render_regulation_section(standard_interpretation_regs, category_map, regulation_list,
+                                              deep_dive_results=deep_dive_results)
 
     if normal_attention_regs:
         section2 += "\n\n### ⚠️ 建议核实条目\n\n"
         section2 += "> 以下条目来源可信，但存在时效或相关性风险，建议通过官方渠道确认后使用。\n\n"
-        section2 += render_regulation_section(normal_attention_regs, category_map, regulation_list)
+        section2 += render_regulation_section(normal_attention_regs, category_map, regulation_list,
+                                              deep_dive_results=deep_dive_results)
 
     if forced_retain_regs:
         section2 += "\n\n### 🔴 未找到可靠来源（核心法规强制保留占位）\n\n"
@@ -1188,7 +1318,8 @@ def assemble_report(
             "按预设清单强制保留原始检索结果以提醒用户不要漏检。**这类条目的来源本身可信度低，"
             "不代表已完成合规确认，请务必自行前往官方渠道核实。**\n\n"
         )
-        section2 += render_regulation_section(forced_retain_regs, category_map, regulation_list)
+        section2 += render_regulation_section(forced_retain_regs, category_map, regulation_list,
+                                              deep_dive_results=deep_dive_results)
 
     # 附录A：已过期法规（不进正文，仅供溯源）—— render_expired_appendix 早已实现，
     # 此前遗漏了调用与赋值，导致 f-string 里 appendix_section 未定义（NameError）
@@ -1206,6 +1337,52 @@ def assemble_report(
                 f"| 产品属性确认（未提及部分采用品类默认值，如与实际产品不符请重新描述） "
                 f"| {defaults_desc} |\n"
             )
+
+    # ── 新增：属性排除法规透明展示（同一原则的另一半，见函数签名注释）──
+    # ← 修复4（2026-07 debug）：此前 excluded_desc 没有做数量截断，也没有
+    # 像同一张表里其他行那样给出"共 N 条"计数——如果某个品类因为属性组合
+    # 命中较多 applies_when 排除条件（比如未来扩展到耳机/门锁等品类，
+    # 一次排除7、8条法规很正常），这一行会变得很长，破坏概览表的可读性，
+    # 且和上面 attribute_summary_row 等其余行的"是，共 X 条"措辞风格不统一。
+    # 现在对齐同一套截断规则：最多展示前5条名称，超出部分用"共 N 条"+"等"
+    # 概括。
+    attribute_excluded_summary_row = ""
+    if attribute_excluded_regulations:
+        excluded_desc = "、".join(r["name"] for r in attribute_excluded_regulations[:5])
+        excluded_suffix = "等" if len(attribute_excluded_regulations) > 5 else ""
+        attribute_excluded_summary_row = (
+            f"| 根据产品属性判断可能不适用（未主动检索，如有疑问请人工确认） "
+            f"| 共 {len(attribute_excluded_regulations)} 条：{excluded_desc}{excluded_suffix} |\n"
+        )
+
+    # 以下三段（2026-08新增）均镜像 attribute_excluded_summary_row 同一
+    # 截断+计数模式，理由同上：避免品类扩展后条目变多时表格行失控变长，
+    # 且与全表其余行"是，共 X 条"措辞风格保持一致。
+    unmapped_context_row = ""
+    if unmapped_user_context:
+        unmapped_context_row = (
+            f"| 用户提及但系统未据此判断的内容（仅供参考） | {unmapped_user_context} |\n"
+        )
+
+    disputed_threshold_excluded_row = ""
+    if disputed_threshold_excluded_regulations:
+        dt_excluded_desc = "、".join(r["name"] for r in disputed_threshold_excluded_regulations[:5])
+        dt_excluded_suffix = "等" if len(disputed_threshold_excluded_regulations) > 5 else ""
+        disputed_threshold_excluded_row = (
+            f"| 根据用户提供的数值参数判断不适用（已排除） "
+            f"| 共 {len(disputed_threshold_excluded_regulations)} 条："
+            f"{dt_excluded_desc}{dt_excluded_suffix} |\n"
+        )
+
+    disputed_threshold_confirmed_row = ""
+    if disputed_threshold_confirmed_regulations:
+        dt_confirmed_desc = "、".join(r["name"] for r in disputed_threshold_confirmed_regulations[:5])
+        dt_confirmed_suffix = "等" if len(disputed_threshold_confirmed_regulations) > 5 else ""
+        disputed_threshold_confirmed_row = (
+            f"| 根据用户提供的数值参数判断确定适用（已按正常法规展示，不再标注争议） "
+            f"| 共 {len(disputed_threshold_confirmed_regulations)} 条："
+            f"{dt_confirmed_desc}{dt_confirmed_suffix} |\n"
+        )
 
     report = f"""# RegPilot 合规情报报告
 
@@ -1232,11 +1409,13 @@ def assemble_report(
 | 身份保护降级（核心法规relevance误判，已按人工核实上限封顶） | {"是，共 " + str(identity_protected_count) + " 条，见下方 🛡️ 标记" if identity_protected_count else "否"} |
 | 分数封顶（语言壁垒/解析失败，展示分非加权公式真实产出） | {"是，共 " + str(confidence_capped_count) + " 条，见下方 ⏫ 标记" if confidence_capped_count else "否"} |
 | 近似标题聚类合并（同域名标题变体，避免重复二次搜索） | {"是，共 " + str(title_dedup_merged_count) + " 条，详见第三部分「补全说明」🔗 标记" if title_dedup_merged_count else "否"} |
-{attribute_summary_row}
+| 已完成深挖（测试项/流程/费用预估） | {deep_dive_completed_count} 条 |
+{attribute_summary_row}{attribute_excluded_summary_row}{unmapped_context_row}{disputed_threshold_excluded_row}{disputed_threshold_confirmed_row}
 ---
 
 ## 第二部分：法规清单
 
+{priority_section}
 {section2}
 
 ---
@@ -1298,6 +1477,7 @@ def node_report(state: RegPilotState) -> RegPilotState:
     generated_at = datetime.today().strftime("%Y-%m-%d %H:%M")
     category_map = state.get("regulation_category_map") or {}
     regulation_list = state.get("regulation_list") or []
+    plan_metadata = state.get("plan_metadata") or {}  # ← 新增：取属性排除法规清单
 
     if not regulations:
         raise ValueError("❌ 报告节点：supplemented_regulations 为空，请检查前序节点是否正常运行")
@@ -1320,6 +1500,8 @@ def node_report(state: RegPilotState) -> RegPilotState:
         active_regs, category, market, reflect_log=reflect_log
     )
 
+    deep_dive_results = state.get("deep_dive_results") or {}  # ← 新增
+
     report = assemble_report(
         market=market,
         category=category,
@@ -1332,6 +1514,11 @@ def node_report(state: RegPilotState) -> RegPilotState:
         reflect_funnel=reflect_funnel,
         product_attributes=state.get("product_attributes"),  # ← 新增
         attribute_source=state.get("attribute_source"),  # ← 新增
+        attribute_excluded_regulations=plan_metadata.get("attribute_excluded_regulations"),  # ← 新增
+        unmapped_user_context=state.get("unmapped_user_context"),  # ← 新增（2026-08）
+        disputed_threshold_excluded_regulations=plan_metadata.get("disputed_threshold_excluded_regulations"),  # ← 新增（2026-08）
+        disputed_threshold_confirmed_regulations=plan_metadata.get("disputed_threshold_confirmed_regulations"),  # ← 新增（2026-08）
+        deep_dive_results=deep_dive_results,  # ← 新增
     )
 
     print(f"✅ 报告节点完成 — 报告共 {len(report)} 字符")

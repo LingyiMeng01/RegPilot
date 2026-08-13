@@ -41,14 +41,16 @@
 """
 
 import os
+import json
 import time
 from datetime import datetime
 from tavily import TavilyClient
 from dotenv import load_dotenv
 from src import config_loader
+from src.llm_client import ask_regpilot
 from src.state import RegPilotState, RegulationItem, make_regulation_item, regulation_item_from_dict
 from src.utils.log_format import truncate_title
-from src.utils.llm_audit import record_relevance_audit, set_audit_round
+from src.utils.llm_audit import record_relevance_audit, record_gap_assessment_audit, set_audit_round
 from src.nodes.node_validate import (
     score_authority,
     score_regulation_level,
@@ -119,7 +121,12 @@ def _log_title_dedup_merges(merge_audit_log: list, reflect_log: list) -> None:
 # ══════════════════════════════════════════════
 
 REFLECT_STATUSES = ["expired", "attention"]   # 触发二次搜索的状态
-MAX_REFLECT_ROUNDS = 1                        # 最大补全轮次（固定1轮，防止死循环）
+MAX_REFLECT_ROUNDS = 1                        # 遗留常量：原"非空即停"循环用，
+                                               # 已被下方 MAX_REFLECT_RETRIES +
+                                               # gap-driven 机制取代（见
+                                               # reflect_item_with_gap_retry()），
+                                               # 保留定义避免影响其他引用点，
+                                               # node_reflect() 主循环不再使用它。
 
 
 # ══════════════════════════════════════════════
@@ -256,6 +263,17 @@ def reflect_one_item(
                                        #   source_url 集合。见 node_reflect() 主函数里的
                                        #   构建注释和文件头"已知结论复用"说明——防止同一份
                                        #   内容在二次搜索里被重新打分成"看似相关"，蒙混过关。
+    query_override:   str = None,     # ← 新增（任务2）：非None时优先于内部
+                                       #   build_reflect_query() 的结果，供
+                                       #   reflect_item_with_gap_retry() 传入
+                                       #   gap-driven拼接出的查询词。本参数只改变
+                                       #   "查什么"，不改变本函数"单次搜索+打分"
+                                       #   的职责边界——重试要不要继续、下一次搜
+                                       #   什么，由调用方决定，不是本函数关心的事。
+    disputed_threshold_confirmed_ids: set = None,  # ← 新增：已被数值阈值判断确认
+                                       #   适用的法规id集合，与 node_validate.py
+                                       #   同一逻辑——命中时不再让下方
+                                       #   regulation_meta 走 disputed 展示模板。
 ) -> list[RegulationItem]:
     """
     对单条 expired/attention 条目执行二次搜索，返回验证后的新官方结果列表（可能为空）。
@@ -266,7 +284,7 @@ def reflect_one_item(
     # 允许进入最终候选列表的权威等级：默认S/A；若该法规是付费标准，放宽到含B级
     allowed_levels = ("S", "A", "B") if is_purchasable else ("S", "A")
 
-    query = build_reflect_query(item, regulation_list=regulation_list)
+    query = query_override or build_reflect_query(item, regulation_list=regulation_list)
 
     response = None
     for attempt in range(2):  # 最多尝试2次（第0次 + 重试1次）
@@ -423,8 +441,14 @@ def reflect_one_item(
             config_loader.get_regulation_meta(target_market, item.get("regulation_id"))
             if item.get("regulation_id") else None
         )
+        _reflect_disputed_overridden = bool(
+            _reflect_regulation_meta and item.get("regulation_id") in (disputed_threshold_confirmed_ids or set())
+        )
+        if _reflect_disputed_overridden:
+            _reflect_regulation_meta = {**_reflect_regulation_meta, "status": None}
         rel_score, rel_desc, rel_status = score_relevance(
-            raw, product_category, target_market, regulation_meta=_reflect_regulation_meta
+            raw, product_category, target_market, regulation_meta=_reflect_regulation_meta,
+            disputed_threshold_overridden=_reflect_disputed_overridden,
         )
         confidence = calculate_confidence(a_score, l_score, r_score, rel_score)
 
@@ -771,13 +795,19 @@ def _handle_found_branch(item, original_status, new_results, reflect_log):
     return final_item
 
 
-def _handle_not_found_branch(item, original_status, is_planned, reflect_log):
+def _handle_not_found_branch(item, original_status, is_planned, reflect_log,
+                              disputed_threshold_confirmed_ids: set = None):
     """
     分支④⑤⑥：二次搜索未找到官方替代，按三种情况分别处理：
       ④ 核心法规（is_planned） → 强制保留原条目，标注 is_forced_retain=True
       ⑤ 非核心 attention 且 relevance>0 → 保留原条目
       ⑥ 非核心 attention 且 relevance=0，或非核心 expired → 丢弃
     返回值：需要加入 final_list 的条目，或 None（表示丢弃）。
+
+    disputed_threshold_confirmed_ids：← 新增（2026-08），原样透传给
+      record_relevance_audit() 的 disputed_threshold_overridden 参数，
+      修复 label_audit.py 对已被数值阈值确认适用的法规仍误报"争议提示"
+      的问题，见该函数同名参数说明。
     """
     print("   → 未找到官方替代")
 
@@ -846,6 +876,9 @@ def _handle_not_found_branch(item, original_status, is_planned, reflect_log):
             score=item.get("score_detail", {}).get("relevance_score", 0),
             desc=item.get("score_detail", {}).get("relevance_desc", ""),
             trigger_reason="forced_retain_fallback",
+            disputed_threshold_overridden=bool(
+                item.get("regulation_id") in (disputed_threshold_confirmed_ids or set())
+            ),
         )
 
         return fallback_item
@@ -870,6 +903,259 @@ def _handle_not_found_branch(item, original_status, is_planned, reflect_log):
 
 
 # ══════════════════════════════════════════════
+# gap-driven 单步重试（任务2，2026-07新增）
+# ══════════════════════════════════════════════
+#
+# 定位声明（避免后续误读为"agent自主决策"）：这里做的事情本质仍是一个
+# 分类器——LLM在预先定义好的 gap_type 有限空间里做单步判断，程序按判断
+# 结果拼接查询词，重试次数受硬上限约束。这是"决策质量/成本优化"，不是
+# "自主规划"或"多轮反思"的agent特征证据（该判断标准详见
+# docs/Overview.md 第五节"如何判断某个节点是否值得升级为LLM决策"）。
+#
+# 相比此前 for _ in range(MAX_REFLECT_ROUNDS) 那种"非空结果即停"的重试：
+# 现在的重试判断标准更严格（必须真正升级为normal才算"足够"），且重试用的
+# 查询词不再是对第一次查询的简单重复——LLM先诊断"这次结果具体缺什么类型
+# 的信息"，程序再据此拼接出有实质差异的查询，而不是问一遍同样的问题
+# 期待运气变好。
+
+MAX_REFLECT_RETRIES = 2  # 硬性重试上限（保险丝角色：LLM充分性判断触顶后
+                          # 无条件终止，不给LLM覆盖这个边界的权限）
+
+# gap_type → 查询词修饰片段。先上线三种，覆盖面不够时再扩展（详见
+# record_gap_assessment_audit 的无条件记录设计——每次判断都留痕，
+# 供标注时判断"LLM是不是被迫在三选一里凑了个勉强答案"，积累够样本后
+# 再决定要不要扩展枚举，而不是现在凭空猜）。
+_GAP_TYPE_QUERY_MODIFIERS = {
+    "authority_confirmation": "official gazette confirmation",   # 缺官方生效确认
+    "scope_clarification":    "applicability scope official guidance",  # 缺适用范围界定
+    "recency_check":          "latest amendment update",         # 缺时效性确认
+}
+
+GAP_ASSESSMENT_PROMPT_TEMPLATE = """
+你在协助判断一条跨境合规法规的检索结果是否足够支撑最终判断。
+
+法规信息：
+- 法规名称：{regulation_name}
+- 法规编号/ID：{regulation_id}
+- 目标市场：{target_market}
+- 产品品类：{product_category}
+
+本次检索使用的查询词：「{query_used}」
+检索结果：{result_summary}
+
+以下是系统能识别的三种信息缺口类型：
+- authority_confirmation：缺少官方生效/权威确认（如来源不是官方，或官方来源未明确确认该法规当前有效）
+- scope_clarification：缺少适用范围的官方说明（如不确定该法规是否真的适用于当前产品/场景）
+- recency_check：缺少时效性确认（如担心找到的版本已过期，需要确认是否为最新修订版）
+
+请判断当前信息缺口最接近上述哪一种类型，并具体说明缺的是什么（missing_entity，
+一句话，不超过30字，用于生成下一次检索的方向，不要输出解释性长句）。
+
+只输出一个合法JSON对象，不输出任何解释文字或代码块标记：
+{{"gap_type": "从三种类型中选一个", "missing_entity": "具体缺口描述"}}
+"""
+
+
+def _strip_json_fence(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("```")[1]
+        if cleaned.startswith("json"):
+            cleaned = cleaned[4:]
+    return cleaned.strip()
+
+
+def _assess_gap(
+    item: RegulationItem,
+    query_used: str,
+    new_results: list,
+    product_category: str,
+    target_market: str,
+) -> dict | None:
+    """
+    单次纯分类+抽取调用，不做自身重试（LLM调用异常直接返回None）。
+    调用方收到None时的处理原则：没有依据生成更好的查询，不做盲目重试，
+    直接终止交给强制保留兜底——这与"评估必须真实，不允许静默降级为
+    默认判定"是同一条项目已有原则（见《过滤架构技术文档》§4核心原则4）
+    在gap-driven场景的延伸。
+    """
+    if new_results:
+        best = max(new_results, key=lambda x: (x["confidence"], x["score_detail"]["relevance_score"]))
+        result_summary = (
+            f"找到候选「{truncate_title(best.get('name', ''), max_len=90)}」"
+            f"（域名：{best.get('domain', '')}，status={best.get('status')}，"
+            f"confidence={best.get('confidence', 0):.1f}，"
+            f"relevance说明：{best.get('score_detail', {}).get('relevance_desc', '无')}）"
+        )
+    else:
+        result_summary = "本次未检索到任何符合官方域名要求的结果"
+
+    prompt = GAP_ASSESSMENT_PROMPT_TEMPLATE.format(
+        regulation_name=item.get("name", ""),
+        regulation_id=item.get("regulation_id") or "无（非规划范围内条目）",
+        target_market=target_market,
+        product_category=product_category,
+        query_used=query_used,
+        result_summary=result_summary,
+    )
+
+    try:
+        raw_response = ask_regpilot(
+            user_question=prompt,
+            system_prompt="你是跨境合规检索助手，只输出符合格式要求的JSON，不输出任何解释文字。",
+            model="deepseek-v4-flash",  # 三选一分类+短文本抽取，用fast tier足够，
+                                          # 与 score_relevance() 的 fast/full 路由
+                                          # 是同一条"能用便宜模型不用贵模型"纪律
+            thinking=False,
+            temperature=0.1,
+            max_tokens=256,
+            json_mode=True,
+            timeout=15.0,
+            retry_backoff=(2, 4),
+            call_tag="reflect_gap_assessment",
+        )
+        parsed = json.loads(_strip_json_fence(raw_response))
+        gap_type = parsed.get("gap_type")
+        missing_entity = (parsed.get("missing_entity") or "").strip()
+        if gap_type not in _GAP_TYPE_QUERY_MODIFIERS or not missing_entity:
+            print(f"   ⚠️  gap判断返回非法gap_type或空missing_entity，判定评估失败：{parsed}")
+            return None
+        return {"gap_type": gap_type, "missing_entity": missing_entity, "raw_output": raw_response}
+    except Exception as e:
+        print(f"   ⚠️  gap判断LLM调用/解析失败：{e}")
+        return None
+
+
+def _build_gap_driven_query(item: RegulationItem, gap_type: str, regulation_list: list = None) -> str:
+    """按gap_type在原查询词基础上追加修饰片段，与原查询保持同一法规身份锚点
+    （复用build_reflect_query()的三级优先链结果作为基底），只是追加了
+    "这次具体缺什么"的限定词，不是重新发明一套查询生成逻辑。"""
+    base_query = build_reflect_query(item, regulation_list=regulation_list)
+    modifier = _GAP_TYPE_QUERY_MODIFIERS.get(gap_type, "")
+    return f"{base_query} {modifier}".strip()
+
+
+def _is_result_sufficient(new_results: list) -> bool:
+    """
+    "足够"的标准是"确实把状态升级为normal"，不是"有非空结果就算数"——
+    这是相比原有 for _ in range(MAX_REFLECT_ROUNDS) 循环（只判断"非空即停"）
+    更严格的地方：非空但仍attention的候选，恰恰是最值得gap-driven重试
+    介入的场景（找到了东西，但可信度还不够），不应该被当作"已解决"提前放行。
+    """
+    if not new_results:
+        return False
+    best = max(new_results, key=lambda x: (x["confidence"], x["score_detail"]["relevance_score"]))
+    return best.get("status") == "normal"
+
+
+def reflect_item_with_gap_retry(
+    client:           TavilyClient,
+    item:             RegulationItem,
+    official_sources: list,
+    product_category: str,
+    target_market:    str,
+    include_domains:  list,
+    regulation_list:  list = None,
+    is_planned:       bool = False,
+    purchasable_ids:  set = None,
+    known_irrelevant_urls: set = None,
+    run_id:           str = "",
+    disputed_threshold_confirmed_ids: set = None,  # ← 新增：原样透传给
+                                       #   reflect_one_item()，见该函数同名
+                                       #   参数说明。
+) -> list[RegulationItem]:
+    """
+    reflect_one_item() 的gap-driven单步重试编排层（任务2）。
+
+    职责边界（与reflect_one_item()严格分离，不修改后者"单次搜索+打分"的职责）：
+        本函数负责"要不要再试一次、下一次搜什么"这两件事的决策与循环控制；
+        reflect_one_item() 依然只负责"给定一个查询词，搜索并打分"，新增的
+        query_override 参数只是让调用方能覆盖它内部默认的build_reflect_query()
+        结果，reflect_one_item() 本身的单一职责边界不变（测试文档已明确
+        它是"参数传入依赖、非模块级函数"，方便独立单测的设计优点，本次
+        改动刻意保留这一点）。
+
+    终止条件（三选一，任一命中即停）：
+        1. _is_result_sufficient() 判定为真（找到了真正normal级别的候选）
+        2. 达到 MAX_REFLECT_RETRIES 硬上限（保险丝，任何情况下无条件生效，
+           不给LLM覆盖这个边界的权限）
+        3. 连续两次gap判断的 (gap_type, missing_entity标准化后) 完全相同，
+           判定为原地打转，提前终止，不浪费剩余重试配额
+        4.（隐含）gap判断本身失败（LLM异常/非法输出）→ 没有依据生成更好的
+           查询，直接终止，不做盲目重试
+
+    否决权边界：本函数的判断只影响"要不要再多花一次检索+LLM配额"，不影响
+    最终 determine_status() 的否决结果——即使提前终止，返回的仍然是
+    reflect_one_item() 按现有四维度评分逻辑算出的结果，调用方
+    _handle_found_branch()/_handle_not_found_branch() 的判定逻辑完全不变，
+    不新增否决点。
+    """
+    query_used = build_reflect_query(item, regulation_list=regulation_list)
+    new_results = reflect_one_item(
+        client, item, official_sources, product_category, target_market, include_domains,
+        regulation_list=regulation_list, is_planned=is_planned,
+        purchasable_ids=purchasable_ids, known_irrelevant_urls=known_irrelevant_urls,
+        query_override=query_used,
+        disputed_threshold_confirmed_ids=disputed_threshold_confirmed_ids,
+    )
+
+    if _is_result_sufficient(new_results):
+        return new_results
+
+    resolved_run_id = run_id or os.getenv("REGPILOT_RUN_ID", datetime.today().strftime("%Y%m%d"))
+    previous_gap_key = None
+
+    for attempt in range(1, MAX_REFLECT_RETRIES + 1):
+        gap = _assess_gap(item, query_used, new_results, product_category, target_market)
+
+        if gap is None:
+            print("   ⚠️  gap判断失败，终止重试，交由强制保留兜底处理")
+            break
+
+        gap_key = (gap["gap_type"], gap["missing_entity"].strip().lower())
+        loop_detected = previous_gap_key is not None and gap_key == previous_gap_key
+
+        record_gap_assessment_audit(
+            run_id=resolved_run_id,
+            regulation_id=item.get("regulation_id"),
+            name=item.get("name", ""),
+            snippet=(new_results[0].get("snippet", "") if new_results else item.get("snippet", ""))[:300],
+            llm_raw_output=gap.get("raw_output", ""),
+            gap_type=gap["gap_type"],
+            missing_entity=gap["missing_entity"],
+            attempt=attempt,
+            loop_detected=loop_detected,
+            source_url=item.get("source_url", ""),
+            domain=item.get("domain", ""),
+            authority_level=item.get("authority_level", ""),
+            disputed_threshold_overridden=bool(
+                item.get("regulation_id") in (disputed_threshold_confirmed_ids or set())
+            ),
+        )
+
+        if loop_detected:
+            print(f"   ⚠️  gap判断连续两次结果相同（{gap_key}），判定原地打转，终止重试")
+            break
+
+        previous_gap_key = gap_key
+        query_used = _build_gap_driven_query(item, gap["gap_type"], regulation_list=regulation_list)
+        print(f"   → gap判断：{gap['gap_type']}（{gap['missing_entity']}），第{attempt}次重试，新查询：「{query_used}」")
+
+        new_results = reflect_one_item(
+            client, item, official_sources, product_category, target_market, include_domains,
+            regulation_list=regulation_list, is_planned=is_planned,
+            purchasable_ids=purchasable_ids, known_irrelevant_urls=known_irrelevant_urls,
+            query_override=query_used,
+            disputed_threshold_confirmed_ids=disputed_threshold_confirmed_ids,
+        )
+
+        if _is_result_sufficient(new_results):
+            break
+
+    return new_results
+
+
+# ══════════════════════════════════════════════
 # 节点主函数
 # ══════════════════════════════════════════════
 
@@ -891,6 +1177,13 @@ def node_reflect(state: RegPilotState) -> RegPilotState:
     regulation_list = state.get("regulation_list", [])
     market = state.get("target_market", "未知市场")
     category = state.get("product_category", "未知产品")
+
+    # 与 node_validate.py 完全一致的一行：已被数值阈值判断确认适用的
+    # 法规集合，透传给下方 reflect_item_with_gap_retry()，避免这些法规
+    # 在二次搜索的语义评分里仍被当作 disputed 处理。
+    disputed_threshold_confirmed_ids = {
+        r["id"] for r in plan_metadata.get("disputed_threshold_confirmed_regulations", [])
+    }
 
     # S/A 级域名作为二次搜索的 include_domains，逻辑与 node_retrieve 完全一致，
     # 保证两次搜索的域名白名单相同
@@ -1000,22 +1293,26 @@ def node_reflect(state: RegPilotState) -> RegPilotState:
             official_sources, include_domains,
         )
 
-        new_results = []
-        for _ in range(MAX_REFLECT_ROUNDS):
-            new_results = reflect_one_item(
-                client, item, item_official_sources, category, market, item_include_domains,
-                regulation_list=regulation_list,
-                is_planned=is_planned,
-                purchasable_ids=purchasable_ids,
-                known_irrelevant_urls=known_irrelevant_urls,
-            )
-            if new_results:
-                break
+        # ← 切换为 gap-driven 单步重试编排层（任务2）。原 for _ in
+        # range(MAX_REFLECT_ROUNDS) 的"非空即停"循环已被
+        # reflect_item_with_gap_retry() 内部更严格的终止条件取代
+        # （见该函数文档字符串），此处不再需要外层循环包裹。
+        new_results = reflect_item_with_gap_retry(
+            client, item, item_official_sources, category, market, item_include_domains,
+            regulation_list=regulation_list,
+            is_planned=is_planned,
+            purchasable_ids=purchasable_ids,
+            known_irrelevant_urls=known_irrelevant_urls,
+            disputed_threshold_confirmed_ids=disputed_threshold_confirmed_ids,
+        )
 
         if new_results:
             final_list.append(_handle_found_branch(item, original_status, new_results, reflect_log))
         else:
-            result_item = _handle_not_found_branch(item, original_status, is_planned, reflect_log)
+            result_item = _handle_not_found_branch(
+                item, original_status, is_planned, reflect_log,
+                disputed_threshold_confirmed_ids=disputed_threshold_confirmed_ids,
+            )
             if result_item is not None:
                 final_list.append(result_item)
 

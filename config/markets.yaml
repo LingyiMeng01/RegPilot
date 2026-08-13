@@ -71,6 +71,18 @@
 #                       CROSS_MARKET.known_url_anchors（按 regulation_id 合并，
 #                       两处不可重复定义同一 id，否则 get_known_url_anchors() 抛错）。
 #                       单条字段：url / title / name_zh / source_category / verified_date / note
+#   applies_when        可选  list[str] | dict，产品属性驱动的适用性条件（详见
+#                       "产品属性驱动 Schema"一节），由 config_loader.
+#                       filter_regulations_by_attributes() 消费；不满足条件的法规
+#                       在 node_plan 阶段被直接排除（二元闸门，不产生"未确认"状态）
+#   disputed_threshold  可选  dict，仅挂在"适用性随连续数值变量变化的disputed法规"上
+#                       （如 LVD_2014_35 的电压阈值），由 config_loader.
+#                       evaluate_disputed_threshold() 消费，产出确定适用/确定不适用/
+#                       未确认三态判断（与 applies_when 的二元闸门语义不同，独立实现，
+#                       不共用同一判定函数）。字段：attribute（须为 PRODUCT_ATTRIBUTE_
+#                       SCHEMA 中 type=numeric 的属性名）/ unit / value_kind（可选）/
+#                       boundaries（数值列表，支持未来多段阈值）/ segments（每段对应的
+#                       range/applies/note，长度须为 boundaries长度+1）
 #   is_cross_market     仅 universal_requirements 条目由 config_loader 自动打标注入
 #                       （load_market_config()运行时写入），不需要人工在 yaml 里填写
 #
@@ -100,28 +112,70 @@
 #   （通过 get_product_keywords() 做别名归一化查表，见该函数文档）
 
 # ══════════════════════════════════════════════
-# 产品属性驱动 Schema（2026-07新增）
+# 产品属性驱动 Schema（2026-07新增，2026-08扩展数值型）
 # ══════════════════════════════════════════════
 # 设计原则：
-#   - status: active   → 当前已有法规条目通过 applies_when 引用该属性
+#   - status: active   → 当前已有法规条目通过 applies_when/disputed_threshold 引用该属性
 #   - status: reserved → 已登记但尚无法规条目引用，为未来品类扩展占位；
-#                         validate_config.py 会对"reserved属性被applies_when引用"
-#                         给出非致命警告（该属性无默认值配置，实际运行时恒为false）
+#                         validate_config.py 会对"reserved属性被applies_when/
+#                         disputed_threshold引用"给出非致命警告（该属性无默认值
+#                         配置，applies_when场景下实际运行时恒为false）
+#   - type: boolean | enum | numeric（2026-08新增判别字段）：
+#       boolean/enum 供 applies_when 消费；numeric 供 disputed_threshold 消费。
+#       未显式声明 type 的旧条目，node_parse_input._build_attribute_candidates_
+#       for_prompt() 按"有values则enum、否则boolean"推断，向后兼容，不强制
+#       所有已登记的 reserved 占位属性补齐这个字段。
+#       numeric 类型额外字段：unit（单位）、value_kind（可选，区分同一物理量的
+#       不同测量口径，如 voltage_v 的 DC/AC）。numeric 属性没有
+#       CATEGORY_DEFAULT_ATTRIBUTES 兜底默认值这一说（不该有品类通用默认，
+#       如电压这类参数），未提供就是缺失，不是0。
 #   - 新增属性必须先在此登记，CATEGORY_DEFAULT_ATTRIBUTES 和 applies_when 引用
 #     未登记属性会被 validate_config.py 判为硬错误（拼写保护）
 PRODUCT_ATTRIBUTE_SCHEMA:
   has_battery:
     desc: "是否含可充电电池（触发电池安全/运输类法规，如UN38.3/IEC62133-2）"
     status: active
+    type: boolean
   battery_capacity_tier:
     desc: "电池容量分级：100Wh是航空运输申报的关键阈值。当前无法规条目
            以此作为适用性判断依据（IATA_PI965讲的是充电量而非容量阈值），
            为未来预留判断维度，不参与任何 applies_when 过滤。"
     status: active
+    type: enum
     values: [under_100wh, over_100wh]
   has_wireless_charging:
     desc: "是否含Qi/WPT无线充电模块"
     status: active
+    type: boolean
+  voltage_v:
+    desc: "产品工作电压（DC），驱动LVD_2014_35电压阈值型法规的适用性判断——
+           LVD原文本身界定的DC阈值为75V（50-1000V for AC / 75-1500V for DC），
+           这是已确定的公开法规条文，不是需要调研的信息，本字段只是把 markets.
+           yaml 里既有的文字说明结构化。"
+    status: active
+    type: numeric
+    unit: V
+    value_kind: DC   # 仅支持DC场景（充电宝天然是直流设备）；LVD原文还有AC50V
+                      # 阈值分支，本轮不实现，待出现AC场景真实需求再扩展，
+                      # 避免为不存在的场景过度设计
+  rf_transmit_power_mw:
+    desc: "RF模块最大发射功率，预留供未来路由器/耳机/手表品类的SRD类法规阈值判断"
+    status: reserved
+    type: numeric
+    unit: mW
+  operating_frequency_mhz:
+    desc: "工作频段，预留供未来频谱许可类法规阈值判断"
+    status: reserved
+    type: numeric
+    unit: MHz
+  battery_capacity_wh:
+    desc: "电池容量（瓦时），预留供IATA_PI965等运输类法规的100Wh阈值判断；
+           与 battery_capacity_tier（枚举展示字段，纯展示不参与过滤）语义有
+           重叠，两者关系留待 battery_capacity_wh 真正激活时评估，本轮只
+           登记不处理。"
+    status: reserved
+    type: numeric
+    unit: Wh
   has_bluetooth:
     desc: "是否含蓝牙模块（耳机品类的核心触发属性，充电宝当前regulations未直接引用）"
     status: reserved
@@ -168,6 +222,32 @@ CATEGORY_DEFAULT_ATTRIBUTES:
   #   has_battery: true, has_bluetooth: true, processes_health_data: true
   # "wifi router":           # 待该品类 regulations[] 补齐后启用
   #   is_rf_high_power_emitter: true, is_connected_device: true
+
+# ══════════════════════════════════════════════
+# 销售上下文 Schema（2026-07新增，任务3）
+# ══════════════════════════════════════════════
+# 与 PRODUCT_ATTRIBUTE_SCHEMA 刻意分开维护、不合并成同一张表：
+#   - PRODUCT_ATTRIBUTE_SCHEMA 驱动 applies_when 法规适用性过滤，决定
+#     "这条法规要不要检索"；
+#   - SALES_CONTEXT_SCHEMA 只影响 node_compare 阶段的优先级排序权重，
+#     不参与任何 applies_when 判断、不影响检索/验证/补全任何一个环节。
+# 混进同一张表会让人误以为销售模式也能过滤法规适用性，边界会模糊——
+# 这条区分本身就是这两张表存在的意义，不是维护成本的浪费。
+#
+# 没有类似 CATEGORY_DEFAULT_ATTRIBUTES 的默认值兜底表：销售模式/规模是
+# 用户的商业决策，没有"品类默认值"这个概念，用户没提就是 None，
+# 不能替用户编一个假设的默认销售模式。
+#
+# 枚举值来源：跨境电商常见分类，如后续接触真实用户发现覆盖不足，
+# 在此扩展即可，不需要改动任何节点代码（node_parse_input.py 的候选清单
+# 通过 get_sales_context_schema() 动态读取本表）。
+SALES_CONTEXT_SCHEMA:
+  sales_mode:
+    desc: "销售模式（影响认证紧迫度/成本敏感度权重，不参与法规适用性过滤）"
+    values: [amazon_fba, independent_dtc, b2b_distributor]
+  sales_scale:
+    desc: "销售规模（同上，不参与法规适用性过滤）"
+    values: [pilot_small, growth_medium, established_large]
 
 # ══════════════════════════════════════════════
 # 第一级：核心市场（Tier 1）
@@ -251,6 +331,18 @@ EU:
       status: disputed
       notes: "【存疑】标准充电宝工作电压低于75V DC，理论上不在LVD适用范围内；安全要求由GPSR承接；测试标准EN 62368-1相同，实际影响有限；报告中需注明此技术争议，建议用户向认证机构确认"
       search_query: "LVD 2014/35/EU low voltage directive power bank scope applicability 75V threshold EUR-Lex"
+      disputed_threshold:
+        attribute: voltage_v
+        unit: V
+        value_kind: DC
+        boundaries: [75]
+        segments:
+          - range: "<75"
+            applies: false
+            note: "低于75V DC不适用LVD，安全要求由GPSR承接"
+          - range: ">=75"
+            applies: true
+            note: "适用LVD，需按其技术要求进行合规评估"
     - id: EU_RED_2014_53
       name: "RED (EU) 2014/53/EU"
       category: "[产品专项]"

@@ -5,4 +5,5 @@ from src.nodes.node_retrieve import node_retrieve
 from src.nodes.node_identify import node_identify
 from src.nodes.node_validate import node_validate
 from src.nodes.node_reflect import node_reflect
+from src.nodes.node_deep_dive import node_deep_dive
 from src.nodes.node_report import node_report

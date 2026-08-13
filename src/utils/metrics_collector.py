@@ -28,6 +28,14 @@ from collections import Counter
 
 METRICS_DIR = Path("metrics")
 
+# parse阶段（用户输入解析）质量记录目录——与 METRICS_DIR 下的常规
+# <run_id>.json（法规管线指标）物理隔离，理由见 record_parse_outcome()
+# docstring。命名刻意用 parse_input_* 前缀，避免与本文件下方已有的
+# parse_failure_count 字段（relevance打分阶段LLM输出解析失败计数，
+# 语义完全不同）撞名造成阅读混淆。
+PARSE_SUCCESS_DIR = METRICS_DIR / "parse_input_success"
+PARSE_FAILURE_DIR = METRICS_DIR / "parse_input_failures"
+
 
 
 def collect_run_metrics(state: dict, run_id: str = None, run_dir: Path = None) -> dict:
@@ -154,3 +162,65 @@ def _identity_match_rate(validated: list) -> float | None:
 def _status_distribution(supplemented: list) -> dict:
     dist = Counter(r.get("status", "unknown") for r in supplemented)
     return dict(dist)
+
+
+def record_parse_outcome(run_id_hint: str, parse_state: dict) -> dict:
+    """
+    记录一次 resolve_user_input() 会话的输入解析质量指标——与
+    collect_run_metrics() 完全独立的姊妹函数（字段结构本质不同就不
+    共用同一个函数/文件，这条原则本项目已经用过多次：
+    record_deep_dive_audit() 不复用 record_relevance_audit()、
+    record_parse_input_audit() 不复用 record_relevance_audit() 都是
+    同一条原则的落地）。
+
+    单一调用点：只在 main.py::resolve_user_input() 内部、无论最终解析
+    成功还是追问轮数耗尽都调用一次。这保证"总尝试会话数"这个分母永远
+    完整——彻底失败的会话根本不会跑到 main_graph/orchestrator_graph，
+    collect_run_metrics() 永远不会被调用，metrics/<run_id>.json 也永远
+    不会产生，如果不在这里单独兜底记录，"parse彻底失败"这件事会在整套
+    指标体系里完全"隐身"，aggregate_metrics.py 算出来的任何比率都会
+    默默地漏掉分母里最重要的一部分。
+
+    main() 和 main_orchestrator() 两条入口共享同一个
+    resolve_user_input() 实现，因此天然共享这一份记录，不需要在两个
+    入口分别改造 initial_state 去携带 clarification_round/
+    parse_llm_exception_count 这两个仅服务于parse阶段自身的计数器。
+
+    命名说明：目录名与函数名统一用 parse_input_* 前缀，与
+    collect_run_metrics() 里已有的 parse_failure_count 字段（relevance
+    打分阶段LLM输出解析失败计数，与"用户输入解析"完全是两个问题）
+    刻意区分，避免中文名字碰巧相似导致未来在 aggregate_metrics.py 里
+    被误认成同一个指标。
+
+    写入位置（按结果二选一，不会同时写两处）：
+        metrics/parse_input_success/<run_id_hint>.json  —— 解析最终成功
+        metrics/parse_input_failures/<run_id_hint>.json —— 追问轮数耗尽，
+            main.py 即将抛出 RuntimeError 终止流程前的最后状态快照
+    """
+    outcome = "needs_clarification_exhausted" if parse_state.get("needs_clarification") else "resolved"
+
+    record = {
+        "run_id_hint":  run_id_hint,
+        "timestamp":    datetime.now().isoformat(),
+        "outcome":      outcome,
+        "clarification_rounds_used":  parse_state.get("clarification_round", 0),
+        "parse_llm_exception_count":  parse_state.get("parse_llm_exception_count", 0),
+    }
+
+    if outcome == "resolved":
+        record["target_markets"]   = parse_state.get("target_markets")
+        record["product_category"] = parse_state.get("product_category")
+        target_dir = PARSE_SUCCESS_DIR
+    else:
+        record["last_raw_user_input"]   = parse_state.get("raw_user_input")
+        record["clarification_reasons"] = parse_state.get("clarification_reasons")
+        record["parse_missing_fields"]  = parse_state.get("parse_missing_fields")
+        target_dir = PARSE_FAILURE_DIR
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    out_path = target_dir / f"{run_id_hint}.json"
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(record, f, ensure_ascii=False, indent=2)
+
+    print(f"📊 parse阶段指标已写入 {out_path}")
+    return record

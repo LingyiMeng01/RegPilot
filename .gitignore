@@ -32,3 +32,7 @@ runs/
 metrics/
 
 技术文档/
+
+*.sqlite
+*.sqlite3
+checkpoints/

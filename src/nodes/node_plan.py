@@ -1,65 +1,43 @@
 """
 规划节点 — node_plan.py
-职责：读取 markets.yaml 获取权威法规清单，调用 LLM 补充分析角色
+职责：读取 markets.yaml 获取权威法规清单，对清单做确定性优先级打分
 可扩展方向：
   - 接入销售模式（sales_mode）字段，区分 B2B/B2C 的差异化法规要求
   - 接入法规效力等级（regulation_authority_level），区分强制/推荐标准
   - 支持多市场并行规划（当前仅单市场）
   - Tier 3 市场可触发「人工核实」提醒标记
+
+2026-07 变更：移除原有的 LLM 优先级排序调用（PLAN_PROMPT_TEMPLATE /
+ENABLE_PLAN_LLM_ANALYSIS 开关整体退休）。
+
+移除原因：
+  1. 该调用产出的 priority_analysis/regulation_list 排序结果从未被
+     node_report.py 消费（《检索与规划架构技术文档》§2.4 已记录的技术债），
+     是一次纯粹烧钱不产生任何下游效果的LLM调用。
+  2. 该调用的设计思路（"让LLM直接判断哪条法规更该优先处理"）与项目后来
+     在 node_compare.py 里确立的跨市场优先级排序框架原则直接冲突——
+     那边明确否决了"LLM给优先级印象分"的方案，坚持排序必须由确定性
+     加权公式产生，LLM 只能包装文案、不参与排序数字本身的产生。保留
+     这次调用等于让一个已被自己项目否决的设计思路继续存活。
+
+替代方案：改用 src/utils/priority_scoring.py 里的确定性加权公式（与
+node_compare.py 跨市场对比共用同一套打分逻辑，不是另起一套），单市场场景下
+market_tier 对全部法规是同一个值（本市场的tier），排序主要由
+mandatory_strength（法规status）+ effective_urgency（生效日期紧迫度）+
+sales_context（如果State里提供了销售模式/规模）三维驱动。理由文案
+（build_priority_note()）同样规则驱动，不调用LLM，保证"分数说什么、
+理由就说什么"的一致性——这是原LLM版本无法保证的（LLM可能算出的排序和
+它自己写的理由文案不完全对得上）。
 """
 
-import re
-import json
 from src.state import RegPilotState
-from src.llm_client import ask_regpilot
 from src.config_loader import (
     load_market_config, get_regulation_dicts,
     get_seed_queries, get_regulation_query_coverage,
     resolve_product_attributes, filter_regulations_by_attributes,
-    CODE_TO_MARKET_NAME_MAP,  # ← 新增：仅用于展示层归一化（详见下方 market 变量注释）
+    CODE_TO_MARKET_NAME_MAP,  # ← 仅用于展示层归一化（详见下方 market 变量注释）
 )
-
-# ── 开关：是否启用 LLM 优先级分析 ──
-# False 时直接跳过 ask_regpilot 调用，走 yaml 原始清单降级路径
-# （与 except 分支行为完全一致：regulation_list = regulation_dicts, priority_analysis = []）。
-# 用途：调试/省成本场景下临时关闭 LLM 调用，不需要真的触发异常来复用降级逻辑。
-ENABLE_PLAN_LLM_ANALYSIS = True
-
-def _build_row_key_map(regulation_dicts: list[dict]) -> dict[str, dict]:
-    """
-    给每条法规分配一个稳定的行内编号 row_key，供 LLM 回填排序结果时使用。
-    优先用真实 regulation_id；没有 id 的法规（未来人工漏填的情况）
-    退化用 "ROW_{index}" 占位，保证任何法规都有唯一、稳定、无歧义的标识符
-    可供LLM原样回传——彻底不依赖对法规名称字符串做正则剥离/匹配。
-    """
-    row_map = {}
-    for idx, reg in enumerate(regulation_dicts):
-        key = reg.get("id") or f"ROW_{idx}"
-        row_map[key] = reg
-    return row_map
-
-# ── Prompt 模板 ──
-# 注意：法规清单由 yaml 提供，LLM 只做优先级排序和风险提示
-# 不再让 LLM 凭记忆生成法规，从机制上消除幻觉
-PLAN_PROMPT_TEMPLATE = """
-你是一个跨境出口合规专家。
-用户想将「{product_category}」出口到「{target_market}」市场。
-
-以下是该市场的权威法规清单，每条格式为「编号: 法规名称」（来源：官方配置数据库，不得修改、不得增删）：
-{regulation_list_text}
-
-请完成以下两项分析任务：
-任务1：从以上法规中，标注每条属于【强制认证】【合规义务】【运输底层要求】中的哪一类
-任务2：按「对出口影响的优先级」从高到低排序，每条用一句话说明原因
-
-输出要求：
-- 只输出一个合法的 JSON 对象，不输出任何解释、代码块标记或其他文字
-- regulation_list 字段必须原样返回上面清单中每条的「编号」（不是法规名称），
-  必须包含全部 {regulation_count} 个编号，不得增删、不得编造新编号
-- 格式如下：
-
-{{"regulation_list": ["编号1", "编号2"], "priority_analysis": [{{"regulation": "编号", "type": "强制认证", "priority_note": "原因"}}]}}
-"""
+from src.utils.priority_scoring import score_regulation_priority, build_priority_note
 
 
 def _build_category_map(regulation_dicts: list[dict]) -> dict[str, str]:
@@ -117,24 +95,58 @@ def _build_keyword_regulation_map(regulation_dicts: list[dict], regulation_queri
     return query_to_id
 
 
+def _apply_priority_scoring(
+    regulation_dicts: list[dict],
+    market_tier: int,
+    sales_mode: str | None,
+    sales_scale: str | None,
+) -> list[dict]:
+    """
+    对每条法规原地写入 priority_score / priority_note 两个新字段，并按
+    priority_score 降序返回一份新列表（不修改传入列表的顺序，返回排序后的
+    新列表）。
+
+    与 node_compare.py::compute_priority_ranking() 调用同一套
+    score_regulation_priority()，market_tier 在单市场场景下对全部法规是
+    同一个值（本市场的tier），因此该维度在单市场内部排序中不产生区分度，
+    这是预期行为——mandatory_strength/effective_urgency/sales_context
+    三维才是单市场场景下真正驱动排序的因素，market_tier 这一维是为跨市场
+    对比场景保留的，单市场场景下它对所有法规打分结果相同、不影响相对顺序。
+    """
+    scored = []
+    for reg in regulation_dicts:
+        score, dims = score_regulation_priority(
+            reg_status=reg.get("status"),
+            effective_date=reg.get("effective_date"),
+            market_tier=market_tier,
+            sales_mode=sales_mode,
+            sales_scale=sales_scale,
+        )
+        reg["priority_score"] = score
+        reg["priority_note"] = build_priority_note(dims)
+        scored.append(reg)
+    return sorted(scored, key=lambda r: r["priority_score"], reverse=True)
+
+
 def node_plan(state: RegPilotState) -> RegPilotState:
     """
     规划节点
-    读取：target_market, product_category, product_attributes（可选）
-    写入：regulation_list, search_keywords, keyword_regulation_map,
+    读取：target_market, product_category, product_attributes（可选）,
+          sales_mode（可选）, sales_scale（可选）
+    写入：regulation_list（含 priority_score/priority_note，已按分数降序排列）,
+          search_keywords, keyword_regulation_map,
           regulation_category_map, product_attributes, plan_metadata
     """
 
-    # ── market 变量：仅用于本节点自身的日志/LLM prompt 展示，不影响配置读取 ──
+    # ── market 变量：仅用于本节点自身的日志展示，不影响配置读取 ──
     # load_market_config() 内部已经用 MARKET_NAME_MAP 自行归一化（中文名/
     # 市场代码/任意大小写均可正确解析，见该函数实现），所以这里不需要、
     # 也不应该为了"读对配置"这件事再做一次转换——直接把 state["target_market"]
     # 原样传给它即可。
     #
-    # 这里单独转一次只是为了让本节点打印的日志和喂给 LLM 的 prompt 里，
-    # 市场名称显示为中文（如"欧盟"）而不是代码（如"EU"），纯展示优化；
-    # 即使不转换，功能也不会出错，只是日志/prompt 好看程度打折。
-    # 按项目现有实际调用路径（main.py / market_branch_worker.py），
+    # 这里单独转一次只是为了让本节点打印的日志里市场名称显示为中文
+    # （如"欧盟"）而不是代码（如"EU"），纯展示优化；即使不转换，功能也
+    # 不会出错。按项目现有实际调用路径（main.py / market_branch_worker.py），
     # state["target_market"] 传进来的本来就已经是中文名，这里的转换
     # 大多数时候是原样返回，只在有调用方传了代码时才真正生效。
     market   = CODE_TO_MARKET_NAME_MAP.get(state["target_market"], state["target_market"])
@@ -147,7 +159,7 @@ def node_plan(state: RegPilotState) -> RegPilotState:
     # 变量——两者对 load_market_config() 而言效果一致（它自己会归一化），
     # 但传原始值更直接，避免让读者误以为「必须先转换成中文名才能传给它」。
     market_config = load_market_config(state["target_market"])
-    regulation_dicts = get_regulation_dicts(market_config)  # 新增：组装完整 Dict，供写入 State
+    regulation_dicts = get_regulation_dicts(market_config)  # 组装完整 Dict，供写入 State
     seed_queries = get_seed_queries(market_config)
 
     # ── 方向C：只为"seed_queries覆盖不到"的法规生成专项搜索词 ──
@@ -177,6 +189,38 @@ def node_plan(state: RegPilotState) -> RegPilotState:
         regulation_dicts, product_attributes
     )
 
+    # ══════════════════════════════════════════════
+    # disputed_threshold 二次过滤
+    # ══════════════════════════════════════════════
+    # 在 applies_when 过滤结果之上，进一步消费 node_attribute_gateway（parse_graph
+    # 内部节点）写入的 disputed_threshold_judgments——三态判断中的 "not_applies"
+    # 从适用清单里剔除（性质等同 attribute_excluded，只是判据不同：数值阈值而非
+    # 布尔/equals条件）；"applies" 记录进 disputed_threshold_confirmed_regulations，
+    # 仅用于下游（node_validate/node_reflect）覆盖 disputed 展示模板，不改变其
+    # "适用"身份，因此不从 applicable_regs 里挪走；"unconfirmed" 不做任何过滤，
+    # 该法规维持原有 disputed 状态，走既有开放流程（原样保留在 applicable_regs，
+    # 不出现在这两个新列表里）。
+    disputed_threshold_judgments = state.get("disputed_threshold_judgments") or {}
+    dt_excluded_ids = {
+        rid for rid, j in disputed_threshold_judgments.items() if j["outcome"] == "not_applies"
+    }
+    dt_confirmed_ids = {
+        rid for rid, j in disputed_threshold_judgments.items() if j["outcome"] == "applies"
+    }
+    dt_excluded_regs = [r for r in applicable_regs if r.get("id") in dt_excluded_ids]
+    applicable_regs = [r for r in applicable_regs if r.get("id") not in dt_excluded_ids]
+    dt_confirmed_regs = [r for r in applicable_regs if r.get("id") in dt_confirmed_ids]
+
+    if dt_excluded_regs:
+        print(f"⏭️  阈值判定：{len(dt_excluded_regs)} 条法规因 disputed_threshold 数值判断"
+              f"不适用被排除（"
+              f"{'、'.join(r['name'] for r in dt_excluded_regs[:3])}"
+              f"{'等' if len(dt_excluded_regs) > 3 else ''}）")
+    if dt_confirmed_regs:
+        print(f"✅ 阈值判定：{len(dt_confirmed_regs)} 条法规经 disputed_threshold 数值判断确认适用（"
+              f"{'、'.join(r['name'] for r in dt_confirmed_regs[:3])}"
+              f"{'等' if len(dt_confirmed_regs) > 3 else ''}）")
+
     # 只保留"适用法规"各自的 search_query，从 coverage 结果里同步剔除——
     # 否则被属性排除的法规仍会走"是否被seed覆盖"判断并生成检索词，
     # 属性过滤形同虚设。被属性排除的法规，其 search_query 既不进
@@ -188,7 +232,7 @@ def node_plan(state: RegPilotState) -> RegPilotState:
     regulation_queries = [q for q in all_uncovered_queries if q in applicable_queries]
     skipped_regulations = [s for s in all_skipped_regulations if s["search_query"] in applicable_queries]
 
-    regulation_dicts = applicable_regs  # ← 后续分类映射/身份映射全部基于过滤后的清单
+    regulation_dicts = applicable_regs  # ← 后续分类映射/身份映射/优先级打分全部基于过滤后的清单
 
     if attribute_excluded_regs:
         print(f"⏭️  属性过滤：{len(attribute_excluded_regs)} 条法规因产品属性不满足 "
@@ -219,79 +263,42 @@ def node_plan(state: RegPilotState) -> RegPilotState:
           f"{len(regulation_category_map)} 条分类映射，"
           f"{len(keyword_regulation_map)} 条搜索词身份映射")
 
-    # ── 第二步：LLM 做优先级分析（不生成法规，只分析）──
-    if not ENABLE_PLAN_LLM_ANALYSIS:
-        print(f"⏭️  规划节点：ENABLE_PLAN_LLM_ANALYSIS=False，跳过 LLM 分析，直接使用 yaml 原始清单")
-        regulation_list = regulation_dicts
-        priority_analysis = []
-    else:
-        row_map = _build_row_key_map(regulation_dicts)
-        regulation_list_text = "\n".join(
-            f"- {key}: {reg['name']}" for key, reg in row_map.items()
-        )
+    # ── 第二步：确定性优先级打分（不调用LLM，替代原有的 PLAN_PROMPT_TEMPLATE 排序）──
+    # sales_mode/sales_scale 读取同一套 State key，与 node_compare.py::node_compare()
+    # 里 state.get("sales_mode")/state.get("sales_scale") 保持一致，确保单市场
+    # 展示的优先级分数与跨市场对比场景使用的是同一份定义、同一份输入。
+    sales_mode = state.get("sales_mode")
+    sales_scale = state.get("sales_scale")
+    regulation_list = _apply_priority_scoring(regulation_dicts, tier, sales_mode, sales_scale)
 
-        prompt = PLAN_PROMPT_TEMPLATE.format(
-            target_market = market,
-            product_category = category,
-            regulation_list_text = regulation_list_text,
-            regulation_count = len(row_map),
-        )
-
-        print(f"⏳ 规划节点：LLM 正在分析优先级...")
-
-        try:
-            raw_response = ask_regpilot(
-                user_question = prompt,
-                system_prompt = "你是跨境出口合规专家，只输出符合格式要求的 JSON，不输出任何解释文字。",
-                model = "deepseek-v4-pro",
-                thinking = False,
-                temperature = 0.1,
-                max_tokens = 2048,
-                json_mode = True,
-            )
-
-            cleaned = raw_response.strip()
-            if cleaned.startswith("```"):
-                cleaned = cleaned.split("```")[1]
-                if cleaned.startswith("json"):
-                    cleaned = cleaned[4:]
-            parsed = json.loads(cleaned.strip())
-
-            if not isinstance(parsed, dict) or "regulation_list" not in parsed:
-                raise ValueError(f"LLM 返回了合法 JSON，但顶层结构不符合预期：{type(parsed).__name__}")
-
-            llm_keys = [str(k).strip() for k in parsed["regulation_list"]]
-            priority_analysis = parsed.get("priority_analysis", [])
-
-            ordered = [row_map[k] for k in llm_keys if k in row_map]
-            matched_keys = set(llm_keys)
-            remaining = [reg for key, reg in row_map.items() if key not in matched_keys]
-            regulation_list = ordered + remaining  # List[Dict]
-
-        except Exception as e:
-            print(f"⚠️  规划节点LLM分析失败/格式异常，降级使用 yaml 原始清单。错误：{e}")
-            regulation_list = regulation_dicts
-            priority_analysis = []
-
-    print(f"✅ 规划节点完成 — {len(regulation_list)} 条法规进入检索队列，"
+    print(f"✅ 规划节点完成 — {len(regulation_list)} 条法规进入检索队列（已按确定性优先级分数排序），"
           f"{len(all_queries)} 条搜索词进入检索队列")
 
     return {
         **state,
         "regulation_list":         regulation_list,
-        "search_keywords":         all_queries,           # ← 改动点：从 seed_queries 改为 all_queries
-        "keyword_regulation_map":  keyword_regulation_map,  # ← 新增：身份解析重构
+        "search_keywords":         all_queries,
+        "keyword_regulation_map":  keyword_regulation_map,
         "regulation_category_map": regulation_category_map,
-        "product_attributes":      product_attributes,      # ← 新增：确保兜底计算的值也回写 State
-        "attribute_source":        attribute_source,         # ← 新增：同上，兜底场景下均为 category_default
+        "product_attributes":      product_attributes,
+        "attribute_source":        attribute_source,
         "plan_metadata": {
             "tier":              tier,
-            "priority_analysis": priority_analysis,
             "official_sources":  market_config.get("official_sources", []),
-            "skipped_regulation_queries": skipped_regulations,  # ← 新增：方向C透明化日志
-            "attribute_excluded_regulations": [  # ← 新增
+            "skipped_regulation_queries": skipped_regulations,  # 方向C透明化日志
+            "attribute_excluded_regulations": [
                 {"name": r["name"], "search_query": r.get("search_query"), "applies_when": r.get("applies_when")}
                 for r in attribute_excluded_regs
+            ],
+            "disputed_threshold_excluded_regulations": [  # 数值阈值判定为不适用
+                {"id": r["id"], "name": r["name"],
+                 "threshold_judgment": disputed_threshold_judgments[r["id"]]}
+                for r in dt_excluded_regs
+            ],
+            "disputed_threshold_confirmed_regulations": [  # 数值阈值判定为确定适用
+                {"id": r["id"], "name": r["name"],
+                 "threshold_judgment": disputed_threshold_judgments[r["id"]]}
+                for r in dt_confirmed_regs
             ],
         },
     }

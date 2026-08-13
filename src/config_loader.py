@@ -26,6 +26,7 @@ CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "config", "markets.y
 _NON_MARKET_TOP_LEVEL_KEYS = (
     "CROSS_MARKET", "SEARCH_CONFIG", "RECENCY_MODEL_OVERRIDES", "PRODUCT_KEYWORDS",
     "PRODUCT_ATTRIBUTE_SCHEMA", "CATEGORY_DEFAULT_ATTRIBUTES",  # ← 新增
+    "SALES_CONTEXT_SCHEMA",  # ← 新增（2026-07，任务3）
 )
 
 # 中文市场名 → yaml 市场代码映射
@@ -655,6 +656,11 @@ def get_regulation_meta(market_code: str, regulation_id: str) -> dict | None:
                 "status": reg.get("status"),  # ← 新增：如 "disputed"， markets.yaml 里部分法规（如LVD_2014_35）
                                               # 已标注已知的适用范围争议，relevance判分环节和label_audit.py标注环节
                                               # 都需要这个信号，不能被当成普通"已确认适用"处理
+                "effective_date": reg.get("effective_date"),  # ← 新增（2026-07，任务3）：
+                                              # 纯增量字段，node_compare.py优先级排序的
+                                              # effective_urgency维度需要它，此前调用方
+                                              # （score_relevance身份上下文注入）不读这个
+                                              # key，新增不影响其行为
             }
     return None
 
@@ -929,6 +935,18 @@ def get_product_attribute_schema() -> dict:
     return all_config.get("PRODUCT_ATTRIBUTE_SCHEMA", {})
 
 
+def get_sales_context_schema() -> dict:
+    """读取 SALES_CONTEXT_SCHEMA（2026-07新增，任务3），供 node_parse_input.py
+    生成销售上下文候选清单、以及后续 node_compare.py 校验字段合法性使用。
+    与 get_product_attribute_schema() 同构但刻意不合并——两张表服务不同职责
+    （法规适用性过滤 vs 排序权重），详见 markets.yaml 中 SALES_CONTEXT_SCHEMA
+    小节注释。没有对应的 resolve_*()/get_category_default_*() 函数，因为
+    销售上下文没有品类默认值兜底这个概念，缺失就是 None，不做合并。"""
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        all_config = yaml.safe_load(f)
+    return all_config.get("SALES_CONTEXT_SCHEMA", {})
+
+
 def get_category_default_attributes(category_canonical: str) -> dict:
     """读取指定品类（canonical key）的默认属性集合，未登记的品类返回空字典
     （诚实兜底：不是"该品类无属性"，而是"该品类尚未接入属性驱动过滤"）。"""
@@ -1015,3 +1033,99 @@ def filter_regulations_by_attributes(
         else:
             excluded.append(reg)
     return applicable, excluded
+
+
+# ══════════════════════════════════════════════════════════════════════
+# ── disputed_threshold：结构化阈值判断（2026-08新增）──
+#
+# 与上面的 applies_when / filter_regulations_by_attributes() 刻意保持
+# 独立实现，不合并成同一套判断管线。理由：
+#   applies_when 是二元闸门（条件不满足直接排除，没有第三种状态），
+#   _attribute_condition_matches() 对"属性值缺失"的处理是 product_attributes.
+#   get(attr) 返回 None → 直接判 False（排除）。
+#   disputed_threshold 需要的是三态判断（确定适用 / 确定不适用 / 未确认），
+#   "属性值缺失"在这里必须映射为"未确认"（保留原有disputed流程），而不是
+#   "不适用"——与 applies_when 的缺失语义正好相反，不能共用同一个判定函数。
+# ══════════════════════════════════════════════════════════════════════
+
+def get_disputed_threshold_regulations(market_config: dict) -> list[dict]:
+    """
+    从 market_config['regulations'] 中筛出配置了 disputed_threshold 的条目。
+
+    只读 regulations[]，不含 universal_requirements（当前无真实用例；
+    需要时按 get_regulation_dicts() 的双源合并模式补第二个来源，本轮不做）。
+
+    返回：[{"id": str, "name": str, "disputed_threshold": dict}, ...]
+    """
+    result = []
+    for reg in market_config.get("regulations", []):
+        dt = reg.get("disputed_threshold")
+        if not dt:
+            continue
+        result.append({
+            "id": reg.get("id"),
+            "name": reg.get("name"),
+            "disputed_threshold": dt,
+        })
+    return result
+
+
+def evaluate_disputed_threshold(
+    disputed_threshold: dict,
+    product_attributes: dict,
+) -> tuple[str, dict]:
+    """
+    纯函数：结合当前已知产品属性，对单条法规的 disputed_threshold 配置做
+    确定性判断（不调用LLM——数值比较是确定性事实，不是需要语义判断的场景）。
+
+    disputed_threshold 结构（定义于 markets.yaml，见该文件 Schema 权威注释块）：
+        {"attribute": str, "unit": str, "value_kind": str（可选）,
+         "boundaries": list[float], "segments": [{"range": str,
+         "applies": bool, "note": str}, ...]}
+
+    返回 (outcome, judgment)：
+        outcome ∈ {"applies", "not_applies", "unconfirmed"}
+        judgment = {"attribute": str, "user_value": float | None,
+                    "boundary": list[float], "applies": bool | None,
+                    "note": str | None}
+        —— judgment 是供 plan_metadata/审计追溯使用的结构化记录，与
+        outcome 共同构成完整的可追溯判断依据（对应 regulation_id/
+        identity_context 的可追溯性要求）。
+
+    "unconfirmed"：product_attributes 里没有该 attribute 的值，是正常的
+    "还不知道"状态，不是错误，调用方（node_attribute_gateway）据此决定
+    是否需要向用户追问。
+
+    当前实现只支持单一 boundary（两段式 </>= 判断）——这是唯一真实用例
+    （LVD_2014_35 的75V单阈值）的形状。boundaries 长度>1时按
+    "数值 < boundaries[0] 判第一段，其余情况判最后一段"处理，中间段落
+    不做精细判断，是已知的窄实现；未来出现真实多段阈值需求时需要重写
+    比较逻辑，不建议现在为不存在的场景过度设计。
+    """
+    attribute = disputed_threshold.get("attribute")
+    boundaries = disputed_threshold.get("boundaries") or []
+    segments = disputed_threshold.get("segments") or []
+
+    user_value = product_attributes.get(attribute)
+    if user_value is None:
+        return "unconfirmed", {
+            "attribute": attribute, "user_value": None,
+            "boundary": boundaries, "applies": None, "note": None,
+        }
+
+    if not boundaries or not segments:
+        # 配置不完整（防御性分支——理论上 validate_config.py 已经在开发期
+        # 拦下这类配置疏漏，运行时走到这里说明校验被绕过或未及时执行）
+        return "unconfirmed", {
+            "attribute": attribute, "user_value": user_value,
+            "boundary": boundaries, "applies": None,
+            "note": "disputed_threshold 配置不完整（boundaries/segments 缺失），无法判定",
+        }
+
+    segment = segments[0] if user_value < boundaries[0] else segments[-1]
+    applies = segment.get("applies")
+    outcome = "applies" if applies else "not_applies"
+    return outcome, {
+        "attribute": attribute, "user_value": user_value,
+        "boundary": boundaries, "applies": applies, "note": segment.get("note"),
+    }

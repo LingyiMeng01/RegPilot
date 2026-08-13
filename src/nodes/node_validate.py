@@ -694,7 +694,14 @@ RELEVANCE_SCORE_MAP = {
 # 判分审计辅助（轨道C，详见 llm_audit.py）
 # ══════════════════════════════════════════════
 
-def _maybe_audit(item: RawRegulationItem, call_tag: str, raw_output: str, score: float, desc: str) -> None:
+def _maybe_audit(
+    item: RawRegulationItem, call_tag: str, raw_output: str, score: float, desc: str,
+    disputed_threshold_overridden: bool = False,  # ← 新增：这条item的判分调用是否
+                                           #   命中了 disputed_threshold_confirmed_ids
+                                           #   （见 node_validate() 主循环调用处）。
+                                           #   透传给 record_relevance_audit()，
+                                           #   修复 label_audit.py 的误导性争议提示。
+) -> None:
     """
     score_relevance() 内部调用，两个通道（fast/full）共用，避免重复代码。
     run_id 通过环境变量 REGPILOT_RUN_ID 获取（main.py 在调用 graph.invoke()
@@ -722,10 +729,14 @@ def _maybe_audit(item: RawRegulationItem, call_tag: str, raw_output: str, score:
         score=score,
         desc=desc,
         trigger_reason=trigger,
+        disputed_threshold_overridden=disputed_threshold_overridden,
     )
 
 
-def _maybe_audit_boundary(item: RawRegulationItem, confidence: float) -> None:
+def _maybe_audit_boundary(
+    item: RawRegulationItem, confidence: float,
+    disputed_threshold_overridden: bool = False,  # ← 新增：同 _maybe_audit()
+) -> None:
     """
     边界分值审计——独立于 _maybe_audit()，在 calculate_confidence() 之后调用。
     修复：此前 should_audit() 内部拿 relevance_score（只可能是0/30/60/100）去跟
@@ -750,6 +761,7 @@ def _maybe_audit_boundary(item: RawRegulationItem, confidence: float) -> None:
         score=confidence,
         desc=f"综合confidence={confidence:.1f}，落在阈值临界±{5}分内",
         trigger_reason=trigger,
+        disputed_threshold_overridden=disputed_threshold_overridden,
     )
 
 
@@ -781,6 +793,16 @@ def score_relevance(
     regulation_meta: dict | None = None,   # ← 新增：已确认身份时的法规元数据
                                             #   （来自 markets.yaml，由调用方按
                                             #   item["regulation_id"] 查出后传入）
+    disputed_threshold_overridden: bool = False,  # ← 新增（2026-08）：调用方
+                                            #   传入的 regulation_meta 是否已因
+                                            #   命中 disputed_threshold_confirmed_ids
+                                            #   被覆盖为 status=None。仅用于透传给
+                                            #   _maybe_audit()/_maybe_audit_boundary()
+                                            #   的审计记录，不影响任何打分逻辑本身——
+                                            #   regulation_meta 参数已经是覆盖后的
+                                            #   结果，本参数只是"覆盖发生过"这件事
+                                            #   本身的旁路标记，供 label_audit.py
+                                            #   判断是否还应该展示争议提示。
 ) -> tuple[float, str, str]:
     """
     语义相关性评分（0~100 分）
@@ -851,7 +873,8 @@ def score_relevance(
             score = RELEVANCE_SCORE_MAP[choice]
             desc = f"{labels[choice]}（fast通道）" if attempts == 1 else f"{labels[choice]}（fast通道，重试后成功）"
             # ← 新增：审计埋点（不影响返回值，不改函数签名）
-            _maybe_audit(item, "relevance_fast", raw, score, desc)
+            _maybe_audit(item, "relevance_fast", raw, score, desc,
+                         disputed_threshold_overridden=disputed_threshold_overridden)
             return score, desc, "ok"
         print(f"   ⚠️ fast通道解析失败，升级到full通道重新评估：{truncate_title(item.get('name',''), max_len=60)}")
         # 不 return，直接落入下方 full 通道逻辑
@@ -886,7 +909,8 @@ def score_relevance(
         tier_note = "（升级后full通道）" if use_fast_tier else ""
         desc = f"{labels[choice]}{tier_note}" if attempts == 1 else f"{labels[choice]}{tier_note}（重试后成功）"
         # ← 新增
-        _maybe_audit(item, "relevance_full", raw, score, desc)
+        _maybe_audit(item, "relevance_full", raw, score, desc,
+                     disputed_threshold_overridden=disputed_threshold_overridden)
         return score, desc, "ok"
 
     return (
@@ -1091,6 +1115,14 @@ def node_validate(state: RegPilotState) -> RegPilotState:
     category         = state.get("product_category", "未知产品")
     product_params   = state.get("product_params",   {})   # V2 预留字段，当前为空
 
+    # disputed_threshold 三态判断中已被数值阈值确认适用的法规集合——这些
+    # 法规虽然 yaml 里 status=="disputed"，但不应再走下方 score_relevance()
+    # 里的 disputed 展示模板（IDENTITY_CONTEXT_DISPUTED_TEMPLATE），
+    # 而是当作普通法规正常评分展示。
+    disputed_threshold_confirmed_ids = {
+        r["id"] for r in plan_metadata.get("disputed_threshold_confirmed_regulations", [])
+    }
+
     if not raw_items:
         raise ValueError("❌ 验证节点：identified_regulations 为空，请检查 node_identify 是否正常运行")
 
@@ -1214,8 +1246,14 @@ def node_validate(state: RegPilotState) -> RegPilotState:
             get_regulation_meta(market, item["regulation_id"])
             if item.get("regulation_id") else None
         )
+        _is_disputed_threshold_overridden = bool(
+            regulation_meta and item.get("regulation_id") in disputed_threshold_confirmed_ids
+        )
+        if _is_disputed_threshold_overridden:
+            regulation_meta = {**regulation_meta, "status": None}   # ← 新增：覆盖，不再走disputed模板
         relevance_score, relevance_desc, relevance_status = score_relevance(
-            item, category, market, regulation_meta=regulation_meta
+            item, category, market, regulation_meta=regulation_meta,
+            disputed_threshold_overridden=_is_disputed_threshold_overridden,
         )
 
         # ── 加权求和 ──
@@ -1225,7 +1263,8 @@ def node_validate(state: RegPilotState) -> RegPilotState:
 
         # ← 新增：边界分值审计（修复此前 should_audit() 内部误用relevance_score
         # 判边界、永远不命中的问题，见 _maybe_audit_boundary() 文档字符串）
-        _maybe_audit_boundary(item, confidence)
+        _maybe_audit_boundary(item, confidence,
+                               disputed_threshold_overridden=_is_disputed_threshold_overridden)
 
         # ── 封顶前快照（P1-1 修复：74.0 封顶透明化）──
         # raw_confidence 保留加权公式算出的原始分数，供下面任何一处封顶发生时

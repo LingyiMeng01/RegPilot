@@ -76,12 +76,24 @@ class ReportSummaryStats(TypedDict):
     removed_no_replacement:       int
     confidence_capped_count:      int  # P1-1新增：非identity_protected类的封顶（语言壁垒/解析失败）
     title_dedup_merged_count:     int  # P1-2新增：近似标题聚类合并次数
+    deep_dive_completed_count:              int   # ← 新增
+    # 2026-08 起：deep_dive_pending_clarification_count / hitl_confirmed_count /
+    # hitl_batch_capped_count 三个字段已删除——法规适用性澄清（原HITL机制）
+    # 已整体前移到 parse_graph 内部的 node_attribute_gateway，node_deep_dive.py
+    # 不再产出 hitl_* 字段，继续保留这三个只读得到 None/恒为0 的统计字段属于
+    # 症状性残留，一并清理（详见 node_deep_dive.py 文件头"2026-08起"说明）。
 
 
 def build_report_summary_stats(
     regulations: list[RegulationItem],
     reflect_log: list | None,
+    deep_dive_results: dict | None = None,   # ← 新增，默认None保持向后兼容
 ) -> ReportSummaryStats:
+    """（原文档字符串不变，此处追加一句）
+    deep_dive_results 为可选的第三个数据源维度（来自 node_deep_dive.py），
+    默认 None——不传时对应两个新计数字段恒为0，不影响任何既有调用方
+    （node_compare.py._stats_row() 目前就是这种未传状态，见下方说明）。
+    """
     active_regs = [r for r in regulations if r.get("status") in ("normal", "attention")]
     expired_regs = [r for r in regulations if r.get("status") == "expired"]
     groups = categorize_active_regulations(active_regs)
@@ -172,6 +184,23 @@ def build_report_summary_stats(
     # removed_no_replacement 的口径来源一致（同样读 cats）。
     title_dedup_merged_count = len(cats["title_dedup_merged"])
 
+    dd_results = deep_dive_results or {}
+    # ── deep_dive_completed_count（新增）──
+    # 统计 sufficiency_status == "sufficient" 的条目数，即真正拿到完整
+    # 测试项/流程/费用估算结构化结果的法规数量，不含 skipped_low_priority/
+    # insufficient_capped 两种未完成状态。
+    deep_dive_completed_count = sum(
+        1 for dd in dd_results.values() if dd.get("sufficiency_status") == "sufficient"
+    )
+    # 2026-08 起：hitl_confirmed_count / hitl_batch_capped_count /
+    # deep_dive_pending_clarification_count 三项统计已删除——
+    # node_deep_dive.py 不再产出 hitl_triggered/hitl_batch_capped/
+    # hitl_would_trigger 字段，法规适用性澄清改由 disputed_threshold
+    # 机制在更早的 parse_graph 阶段完成，其统计口径见
+    # plan_metadata.disputed_threshold_excluded_regulations /
+    # disputed_threshold_confirmed_regulations（node_report.py 直接读取
+    # plan_metadata，不经过本函数）。
+
     return {
         "normal_count":                  len(normal_regs),
         "attention_count":               len(attention_regs),
@@ -191,4 +220,5 @@ def build_report_summary_stats(
         "removed_no_replacement":        removed_no_replacement,
         "confidence_capped_count":       confidence_capped_count,
         "title_dedup_merged_count":      title_dedup_merged_count,
+        "deep_dive_completed_count":     deep_dive_completed_count,
     }

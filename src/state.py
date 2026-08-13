@@ -204,6 +204,23 @@ class RegPilotState(TypedDict):
     parse_missing_fields:   Optional[List[str]] # ["market"] / ["category"] / ["market","category"]
                                                 # 供 main.py 编排循环判断"该追问哪一半"，
                                                 # 不需要重新解析整句话来判断缺了什么
+    clarification_round:    Optional[int]
+    # 市场/品类追问累计轮数，由 node_clarify_market_category 每次循环自增，
+    # 供 parse_graph 内部条件边（graph.py::_route_after_parse_input）判断
+    # 是否已达 MAX_CLARIFICATION_ROUNDS 上限。调用方首次 invoke() 时
+    # 显式传入 0（见 main.py::resolve_user_input()）。
+
+    parse_llm_exception_count: Optional[int]
+    # node_parse_input.py 内 ask_regpilot()/JSON解析 抛出异常（基础设施
+    # 故障，如超时/网络错误/非法JSON）的累计次数，与 needs_clarification
+    # 语义不同：后者是"LLM正常返回但没识别出市场/品类"，前者是"LLM调用
+    # 本身没跑成功"。同一套约定：不需要reducer（parse_graph单线程顺序
+    # 执行），调用方首次 invoke() 显式传入 0，node_parse_input 每次异常
+    # 时读旧值+1写回（经 _clarify(**extra) 透传）。
+    # 供 metrics_collector.record_parse_outcome() 读取，作为"最终解析
+    # 成功，但过程中infra不稳定"这一信号的健康度指标，与
+    # collect_run_metrics() 里已有的 parse_failure_count（relevance打分
+    # 阶段LLM输出解析失败计数，语义完全不同）不要混淆。
 
     # ── 第1层：用户输入（由输入节点写入）──
     target_market: str
@@ -231,11 +248,44 @@ class RegPilotState(TypedDict):
     # "哪些属性是用户说的，哪些是系统按品类默认值猜的"，与
     # plan_metadata.attribute_excluded_regulations 同属"兜底透明化"设计。
 
+    unmapped_user_context: Optional[str]
+    # 用户输入中提到、但未命中任何已知产品属性/销售上下文字段的内容原样
+    # 摘录，由 node_parse_input 与属性/销售上下文同一次LLM调用中一并产出，
+    # 不重复调用LLM。仅供 node_report 展示"仅供参考，未参与自动判断"，
+    # 严禁被任何 applies_when/disputed_threshold/should_deep_dive 判断
+    # 逻辑读取。
+
+    disputed_threshold_judgments: Optional[Dict[str, Dict[str, Any]]]
+    # {regulation_id: {
+    #     "outcome": "applies" | "not_applies" | "unconfirmed",
+    #     "attribute": str, "user_value": float | None,
+    #     "boundary": list[float], "applies": bool | None,
+    #     "note": str | None,
+    #     "source": "parse_input" | "hitl_answer",
+    # }}
+    # 由 node_attribute_gateway（parse_graph内部）写入。node_plan 读取后
+    # 组装进 plan_metadata 的 disputed_threshold_excluded_regulations /
+    # disputed_threshold_confirmed_regulations 两个字段。下游
+    # node_validate/node_reflect/node_deep_dive 不直接读本字段，统一读
+    # plan_metadata.disputed_threshold_confirmed_regulations——避免同一份
+    # 原始数据被多处消费方各自加工，产生口径漂移。
+
     # ── 第2层：规划结果（由规划节点写入）──
     regulation_list:         List[Dict]
     search_keywords:         List[str]
     keyword_regulation_map:  Optional[Dict[str, str]]
     plan_metadata:           Optional[Dict[str, Any]]
+    # {
+    #   "tier": int, "priority_analysis": list[dict],
+    #   "official_sources": list[dict],
+    #   "skipped_regulation_queries": list[dict],
+    #   "attribute_excluded_regulations": [{"name","search_query","applies_when"}],
+    #   "disputed_threshold_excluded_regulations": [{"id","name","threshold_judgment"}],
+    #   "disputed_threshold_confirmed_regulations": [{"id","name","threshold_judgment"}],
+    # }
+    # 完整口径以 node_plan.py 实际产出为准，这里只做速查，避免每次都要
+    # 翻源码确认字段名——此前本字段一直没有 schema 说明，是既有文档空白，
+    # 非本轮改动引入，顺手补上。
     regulation_category_map: Optional[Dict[str, str]]
 
     # ── 第3层：检索结果（由检索节点写入）──
@@ -259,6 +309,27 @@ class RegPilotState(TypedDict):
     # 样式（表格/图表）只改 node_report，不用碰 node_reflect 的统计逻辑，
     # 两者彻底解耦。
 
+    # ── 第5.5层：Deep Dive 结果（由 node_deep_dive 写入）──
+    deep_dive_results: Optional[Dict[str, Dict[str, Any]]]
+    # {regulation_id: {
+    #     "test_items": list[str] | None,
+    #     "certification_process": str | None,
+    #     "responsible_party_note": str | None,
+    #     "estimated_timeline_range": str | None,
+    #     "estimated_cost_range": str | None,
+    #     "sufficiency_status": "sufficient" | "insufficient_capped" |
+    #                            "skipped_low_priority" | "disputed_suppressed",
+    #     "gap_iterations": int,
+    #     "skip_reason": Optional[str],
+    # }}
+    # 2026-08 起：法规适用性澄清已整体前移到 node_attribute_gateway
+    # （parse_graph 内部，plan 之前），本节点不再产出/消费任何 hitl_* 字段
+    # （原 hitl_triggered/hitl_would_trigger/hitl_reason/hitl_round_answered/
+    # hitl_batch_capped 已随 node_hitl_gate.py 一并删除）。
+    deep_dive_log: Optional[List[Dict[str, Any]]]
+    # 结构类似 reflect_log，每条 {regulation_id, action, iteration, ...}，
+    # 供 node_report 回放展示 + 后续人工审阅shadow判断质量
+
     # ── 第6层：最终报告（由生成节点写入）──
     final_report:     str
     report_truncated: Optional[bool]  # ← 新增
@@ -266,6 +337,9 @@ class RegPilotState(TypedDict):
     # ── 预留字段（初版不启用）──
     product_params:             Optional[Dict[str, Any]]
     sales_mode:                 Optional[str]
+    sales_scale:                 Optional[str]  # ← 新增（任务3）：与 sales_mode
+                                                  #   同一批在 node_parse_input
+                                                  #   抽取，无默认值兜底
     certification_cost:         Optional[Dict[str, float]]
     regulation_authority_level: Optional[str]
 
@@ -299,9 +373,52 @@ class OrchestratorState(TypedDict):
     product_category:       str
     product_attributes:     Optional[Dict[str, Any]]
     attribute_source:        Optional[Dict[str, str]]
+    sales_mode:               Optional[str]   # ← 新增（任务3）：node_parse_input阶段
+                                                #   与product_attributes同批抽取，缺失为
+                                                #   None；只供node_compare排序权重使用，
+                                                #   不经Send fan-out传给市场分支（各市场
+                                                #   分支的检索/验证/补全逻辑不需要它）
+    sales_scale:              Optional[str]   # ← 新增（任务3），同上
     needs_clarification:     Optional[bool]
     clarification_reasons:   Optional[List[str]]
     parse_missing_fields:    Optional[List[str]]
+
+    disputed_threshold_judgments: Optional[Dict[str, Dict[str, Any]]]
+    # ← 新增（本次修复）：resolve_user_input() 驱动的 parse_graph 产出，
+    # 与 product_attributes 同批需要 Send fan-out 传给每个市场分支——
+    # 与 sales_mode/sales_scale 不同，disputed_threshold 判断结果直接
+    # 影响 node_plan.py 在每个市场分支内部的法规过滤（哪些disputed法规
+    # 该排除/该按正常展示），不透传会导致每个市场分支的 node_plan()
+    # 读到空字典，判断结果全部退化为"未确认"。
+
+    pending_attribute_questions: Optional[List[Dict[str, Any]]]
+    # 由 node_attribute_gateway 在触发新一轮 interrupt() 时写入，形如
+    # [{"regulation_id", "regulation_name", "attribute", "question"}, ...]，
+    # 即"这一轮到底问了哪些问题"。存在的唯一目的：node_parse_input 在
+    # 紧接着的下一次执行中读取它，把"当前正在追问什么"注入 prompt 上下文，
+    # 否则 LLM 拿到用户一句"80"或"不知道"，完全没有依据判断这是在回答
+    # 哪个问题。node_parse_input 消费完之后必须显式清空（写回 None），
+    # 避免残留到下一次已经不需要它的执行里。
+
+    attribute_clarification_round: Optional[int]
+    # 属性澄清已完整进行的轮数（每次 node_attribute_gateway 触发一次
+    # interrupt() 才算一轮），供其判断是否达到 MAX_ATTRIBUTE_CLARIFICATION_
+    # ROUNDS 上限。与 clarification_round（市场/品类追问计数）是两个独立
+    # 计数器，互不影响。
+
+    opted_out_attributes: Optional[List[str]]
+    # 用户已明确表示"不知道/不想说/跳过"的属性名集合（由 node_parse_input
+    # 依据 LLM 判断的 attribute_clarification_status.user_declined 累积
+    # 写入，只增不减）。node_attribute_gateway 读取它，跳过对这些属性的
+    # 再次追问；即便如此，若 product_attributes 里后续因某种原因确实拿到
+    # 了该属性的值（如未来支持从别处间接推断），最终判断仍以
+    # evaluate_disputed_threshold() 读到的实际值为准，opted_out 只影响
+    # "要不要问"，不影响"有值时怎么判"。
+
+    unmapped_user_context: Optional[str]
+    # ← 新增（本次修复）：同样需要透传给每个市场分支，供各市场的
+    # node_report.py 展示——这是跨市场共享的同一份用户输入，不是
+    # market-specific信息，所有市场报告应展示相同内容。
 
     orchestrator_run_id:     Annotated[Optional[str], _last_write_wins]
 
@@ -314,4 +431,9 @@ class OrchestratorState(TypedDict):
     partial_failures:        Annotated[List[Dict[str, Any]], operator.add]
 
     comparison_summary:      Optional[Dict[str, Any]]
+    priority_ranking:        Optional[List[Dict[str, Any]]]  # ← 新增（任务3）：
+                                                                #   compute_priority_ranking()产出，
+                                                                #   仅多市场场景非空
+    conflict_warnings:       Optional[str]                   # ← 新增（任务3）：
+                                                                #   generate_conflict_warnings()产出
     final_report:            Optional[str]

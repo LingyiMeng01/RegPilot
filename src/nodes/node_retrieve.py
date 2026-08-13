@@ -548,6 +548,23 @@ def search_one_keyword(
 _OJ_REFERENCE_PATTERN = _re.compile(r"\bOJ\s+[LC],?\s*20\d{2}/\d{1,6}\b", _re.IGNORECASE)
 
 # 每条规则三元组：(法域标签, 正则, 归一化函数)
+#
+# 2026-08-08 顺序修复（发现于补齐 extract_regulation_number() 回归测试
+# 过程中，此前完全没有测试覆盖，是历史遗留的静默bug，不是本次新引入的
+# 问题）：SA_SASO / IN_IS / ABNT_NBR 三条规则原先排在通用 IEC 规则之后。
+# pattern.search() 是对整段文本做子串搜索，不要求"从头匹配整个标准名"，
+# 而外层循环按规则表顺序尝试、命中第一条就返回——导致像
+# "SASO IEC 62133"/"IS/IEC 62133"/"ABNT NBR IEC 62133" 这类"某国标准采纳
+# 了某个IEC编号"的复合格式，会被排在前面的通用 IEC 规则提前当成子串
+# "IEC 62133" 匹配掉，归一化为 IEC-62133，永远轮不到后面更具体的
+# SASO_/IS_/ABNT_ 规则——这与三条规则各自的行内注释描述的设计意图
+# （如"IS/IEC 62133 和 IEC 62133 归一化结果不同，不会误并，因为在印度
+# BIS语境下是独立引用"）完全相反，实际运行时会把这些市场专属标准引用
+# 误并进全球通用 IEC 条目，可能导致市场专属合规要求被静默吞并。
+# 修复方式：把这三条"更具体的复合格式"规则挪到通用 IEC 规则之前——
+# 更具体的格式应该优先于更宽泛的格式，这是规则表顺序设计的通用原则，
+# 不是这三条规则独有的特例，未来新增"某国标准引用IEC/ISO编号"这类
+# 复合格式规则时同样要放在对应通用规则之前。
 REGULATION_NUMBER_RULES = [
     (
         "EU_CELEX",
@@ -582,6 +599,29 @@ REGULATION_NUMBER_RULES = [
         lambda m: f"BR-{m.group(2)}/{m.group(1)}",
     ),
     (
+        "SA_SASO",
+        # 2026-07-10：挪到通用 IEC 规则之前，见本表头部说明
+        _re.compile(r"\bSASO\s+(?:IEC\s+)?(\d{3,5})\b", _re.IGNORECASE),
+        lambda m: f"SASO-{m.group(1)}",
+        # SASO 2162 / SASO IEC 62133 → SASO-2162 / SASO-62133
+    ),
+    (
+        "IN_IS",
+        # 2026-07-10：挪到通用 IEC 规则之前，见本表头部说明
+        _re.compile(r"\bIS(?:/IEC)?\s?(\d{4,5})\b", _re.IGNORECASE),
+        lambda m: f"IS-{m.group(1)}",
+        # IS 16046 / IS/IEC 62133 → IS-16046 / IS-62133
+        # 注意：IS/IEC 62133 和 IEC 62133 归一化结果不同（IS-62133 vs IEC-62133），
+        # 不会误并——这两个虽内容相近但在印度BIS语境下是独立引用，保持区分是对的
+    ),
+    (
+        "ABNT_NBR",
+        # 2026-07-10：挪到通用 IEC 规则之前，见本表头部说明
+        _re.compile(r"\bABNT\s+NBR\s+(?:IEC\s+)?(\d{3,5})\b", _re.IGNORECASE),
+        lambda m: f"ABNT-{m.group(1)}",
+        # ABNT NBR IEC 62133 → ABNT-62133
+    ),
+    (
         "IEC",
         _re.compile(r"\bIEC\s?(\d{4,5})(?:[-–](\d+))?\b", _re.IGNORECASE),
         lambda m: f"IEC-{m.group(1)}" + (f"-{m.group(2)}" if m.group(2) else ""),
@@ -614,30 +654,10 @@ REGULATION_NUMBER_RULES = [
         # 年份部分（如 AS/NZS 4268:2012）被忽略，去重时只看标准号
     ),
     (
-        "SA_SASO",
-        _re.compile(r"\bSASO\s+(?:IEC\s+)?(\d{3,5})\b", _re.IGNORECASE),
-        lambda m: f"SASO-{m.group(1)}",
-        # SASO 2162 / SASO IEC 62133 → SASO-2162 / SASO-62133
-    ),
-    (
-        "IN_IS",
-        _re.compile(r"\bIS(?:/IEC)?\s?(\d{4,5})\b", _re.IGNORECASE),
-        lambda m: f"IS-{m.group(1)}",
-        # IS 16046 / IS/IEC 62133 → IS-16046 / IS-62133
-        # 注意：IS/IEC 62133 和 IEC 62133 归一化结果不同（IS-62133 vs IEC-62133），
-        # 不会误并——这两个虽内容相近但在印度BIS语境下是独立引用，保持区分是对的
-    ),
-    (
         "TH_TIS",
         _re.compile(r"\bTIS\s?(\d{3,5})\b", _re.IGNORECASE),
         lambda m: f"TIS-{m.group(1)}",
         # TIS 2217 → TIS-2217
-    ),
-    (
-        "ABNT_NBR",
-        _re.compile(r"\bABNT\s+NBR\s+(?:IEC\s+)?(\d{3,5})\b", _re.IGNORECASE),
-        lambda m: f"ABNT-{m.group(1)}",
-        # ABNT NBR IEC 62133 → ABNT-62133
     ),
 ]
 

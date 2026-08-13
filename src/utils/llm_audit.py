@@ -171,6 +171,16 @@ def record_relevance_audit(
                                            #   三处调用点的 run_id=os.getenv(...)
                                            #   写法）。因此本次改动不需要动
                                            #   任何调用点。
+    disputed_threshold_overridden: bool = False,  # ← 新增（2026-08）：这条记录对应的
+                                           #   判分调用发生时，regulation_meta.status
+                                           #   是否已被 disputed_threshold_confirmed_ids
+                                           #   覆盖为 None（即该法规已被数值阈值机制
+                                           #   确认适用，不再走disputed语义评分模板）。
+                                           #   修复 label_audit.py 的误导性gap：不加
+                                           #   这个字段，标注者会看到一条"已确定适用"
+                                           #   的记录却被提示"这可能是对争议的合理低分
+                                           #   判断"，与实际情况相悖。默认 False 保证
+                                           #   旧调用点（不了解此字段的调用方）行为不变。
 ) -> None:
     """
     追加写入 audit/<run_id>.jsonl 一行。只记录调用现场信息，不记录下游
@@ -231,6 +241,7 @@ def record_relevance_audit(
             "llm_raw_output": llm_raw_output,
             "llm_parsed_score": score,
             "llm_parsed_desc": desc,
+            "disputed_threshold_overridden": disputed_threshold_overridden,
             "timestamp": datetime.now().isoformat(),
         }
         line = json.dumps(record, ensure_ascii=False) + "\n"
@@ -251,3 +262,241 @@ def record_relevance_audit(
                 f.write(line)
     except Exception as e:
         print(f"   ⚠️ 审计记录写入失败（不影响主流程）：{e}")
+
+
+# ══════════════════════════════════════════════
+# node_deep_dive 专用审计记录（独立于 record_relevance_audit()）
+# ══════════════════════════════════════════════
+#
+# 为什么不复用 record_relevance_audit()：字段结构本质不同——relevance审计记录
+# 的是"snippet→单次LLM判分"，deep_dive审计记录的是"sufficiency判断本身"
+# （sufficient/next_query/reasoning），没有 llm_parsed_score/desc 这类
+# 相关性打分特有的字段。硬套同一个函数会导致一半字段永远是占位值，
+# 违反"记录点跟着谁知道这件事走"这条原则的字段层面延伸。
+#
+# 无条件记录：不经过 should_audit() 采样判断，与 forced_retain_fallback
+# 同一设计原则——这类调用量本身就小（每条法规最多 MAX_DEEP_DIVE_RETRIES+1 次），
+# 审查价值高，抽样反而会漏掉真正值得核对的记录。
+
+def record_deep_dive_audit(
+    *,
+    run_id: str,
+    call_tag: str,           # "deep_dive_sufficiency"
+    regulation_id: str | None,
+    market: str,
+    iteration: int,
+    sufficient: bool | None,     # None = 本次调用解析失败
+    next_query: str | None,
+    reasoning: str,
+    trigger_reason: str,         # "gap_assessment_normal" | "gap_assessment_loop_detected" | "gap_assessment_capped"
+    round_tag: str | None = None,
+    run_dir: str | Path | None = None,
+) -> None:
+    """
+    追加写入 audit/<run_id>.jsonl（与 record_relevance_audit() 共用同一份
+    文件，靠 call_tag 区分记录类型，不新开文件——与"round字段而非拆文件区分
+    primary/reflect轮次"是同一个设计选择：同一次run的审计记录集中在一处，
+    方便人工按run_id一次性核查完整判分/判断轨迹）。
+
+    容错设计与写入位置完全对齐 record_relevance_audit()，不重复展开说明。
+    """
+    try:
+        AUDIT_DIR.mkdir(exist_ok=True)
+        record = {
+            "run_id": run_id,
+            "round": round_tag if round_tag is not None else get_audit_round(),
+            "call_tag": call_tag,
+            "trigger_reason": trigger_reason,
+            "regulation_id": regulation_id,
+            "market": market,
+            "iteration": iteration,
+            "sufficient": sufficient,
+            "next_query": next_query,
+            "reasoning": (reasoning or "")[:500],
+            "timestamp": datetime.now().isoformat(),
+        }
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+
+        out_path = AUDIT_DIR / f"{run_id}.jsonl"
+        with open(out_path, "a", encoding="utf-8") as f:
+            f.write(line)
+
+        resolved_run_dir = run_dir if run_dir is not None else os.getenv("REGPILOT_RUN_DIR")
+        if resolved_run_dir:
+            run_dir_path = Path(resolved_run_dir)
+            run_dir_path.mkdir(parents=True, exist_ok=True)
+            copy_path = run_dir_path / "audit.jsonl"
+            with open(copy_path, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception as e:
+        print(f"   ⚠️ deep_dive审计记录写入失败（不影响主流程）：{e}")
+
+
+# ══════════════════════════════════════════════
+# reflect gap-driven 单步重试审计（2026-07新增，任务2）
+# ══════════════════════════════════════════════
+#
+# 设计原则：无条件记录，不经过 should_audit() 的采样判断——与
+# forced_retain_fallback 是同一条设计原则的应用（见文件头/should_audit()
+# 文档字符串："强制保留本身已经是100%值得记录的信号"）。gap判断调用量小
+# （只在 reflect_item_with_gap_retry() 的重试循环内触发，非全量条目），
+# 但审查价值高：人工标注时要判断"LLM在gap_type三选一里是不是被迫凑了个
+# 勉强答案"，这件事必须逐条人工核对，抽样反而会漏掉真正有问题的那几条。
+#
+# 字段复用说明（与 should_audit_confidence() 复用 llm_parsed_score 存
+# confidence、不存 relevance_score，是同一种"记录格式字段不新增，语义按
+# call_tag 区分"的既有模式，详见 record_relevance_audit() 文档字符串）：
+#     llm_parsed_desc  → 存 "{gap_type}:{missing_entity}"，不是 relevance
+#                         的文字描述
+#     llm_parsed_score → 存本次是第几次重试（attempt，从1开始），不是分数
+#     trigger_reason   → "gap_assessment_loop_detected"（判定为原地打转，
+#                         即将转入强制保留分支）或 "gap_assessment_normal"
+#                         （正常生成新查询，继续重试）
+
+def record_gap_assessment_audit(
+    *,
+    run_id: str,
+    regulation_id: str | None,
+    name: str,
+    snippet: str,
+    llm_raw_output: str,
+    gap_type: str,
+    missing_entity: str,
+    attempt: int,
+    loop_detected: bool,
+    source_url: str = "",
+    domain: str = "",
+    authority_level: str = "",
+    run_dir: str | Path | None = None,
+    disputed_threshold_overridden: bool = False,  # ← 新增（2026-08）：透传给
+                                           #   record_relevance_audit()，见该函数
+                                           #   同名参数说明。gap判断同样可能发生在
+                                           #   一条已被数值阈值确认适用的disputed
+                                           #   法规上（reflect_item_with_gap_retry()
+                                           #   的 disputed_threshold_confirmed_ids
+                                           #   在调用现场已经可知），不加这个字段，
+                                           #   label_audit.py 会对这类记录同样误报
+                                           #   争议提示。
+) -> None:
+    """
+    reflect_item_with_gap_retry() 的唯一调用入口，每次LLM gap判断后调用一次，
+    无条件写入（不调用 should_audit()）。round_tag 固定为 "reflect"——
+    gap-driven重试只发生在 node_reflect.py 的二次搜索阶段，不存在 primary
+    轮次的调用现场，与 forced_retain_fallback 的轮次标记方式一致，不依赖
+    contextvar 自动读取（虽然此时 contextvar 也确实是 "reflect"，显式传入
+    更清楚，避免未来调用点顺序调整导致隐式依赖出错）。
+    """
+    trigger_reason = "gap_assessment_loop_detected" if loop_detected else "gap_assessment_normal"
+    record_relevance_audit(
+        run_id=run_id,
+        call_tag="reflect_gap_assessment",
+        regulation_id=regulation_id,
+        name=name,
+        snippet=snippet,
+        llm_raw_output=llm_raw_output,
+        score=float(attempt),
+        desc=f"{gap_type}:{missing_entity}",
+        trigger_reason=trigger_reason,
+        round_tag="reflect",
+        source_url=source_url,
+        domain=domain,
+        authority_level=authority_level,
+        run_dir=run_dir,
+        disputed_threshold_overridden=disputed_threshold_overridden,
+    )
+
+# ══════════════════════════════════════════════
+# parse_input 自然语言解析质量审计（2026-08新增）
+# ══════════════════════════════════════════════
+#
+# 职责：记录 node_parse_input() 每次LLM调用的"用户原话 → 结构化抽取结果"，
+# 供后续人工标注积累成 parse_extraction_accuracy_pct（eval_llm_judgment.py）。
+# 与 record_relevance_audit() 是姊妹函数但字段结构本质不同——relevance审计
+# 记的是"regulation_id+snippet→单一分数"，这里记的是"用户整句话→市场/品类/
+# 属性/销售上下文/未映射内容 多字段联合抽取结果"，没有regulation_id/snippet
+# 这类以单条法规为中心的字段，硬套 record_relevance_audit() 会导致大量字段
+# 常年是无意义占位值，违反"记录点跟着谁知道这件事走"这条原则的字段层面延伸
+# （与 record_deep_dive_audit() 不复用 record_relevance_audit() 是同一决策）。
+#
+# 采样策略：无条件全量记录，不经过 should_audit()——单次会话最多
+# MAX_CLARIFICATION_ROUNDS(3) + MAX_ATTRIBUTE_CLARIFICATION_ROUNDS(5) ≈ 8次
+# 调用，量级和 forced_retain_fallback/reflect_gap_assessment 同级，且这是
+# 下游一切判断（市场/品类/属性/disputed_threshold）的源头输入，审查价值
+# 高于抽样成本，抽样反而会漏掉真正该复核的那几条。
+#
+# run_id 来源说明：本函数被调用时（node_parse_input 执行期间），最终的
+# <market_slug>_<category_slug>_<时间戳> run_id 还未算出（市场/品类本身
+# 就是这次解析要产出的结果）。main.py::resolve_user_input() 在驱动
+# parse_graph 之前会把 REGPILOT_RUN_ID 环境变量临时设为 parse阶段的
+# 占位ID（时间戳+随机后缀），本函数调用方（node_parse_input.py）按
+# 既有约定读取该环境变量即可，不需要新增参数传递链路。因此 parse阶段
+# 审计记录会落在 audit/<parse_hint>.jsonl，与后续 regulation 阶段的
+# audit/<final_run_id>.jsonl 是两个不同文件——这是"parse阶段身份尚未
+# 确定"这一架构现实的直接体现，label_audit.py 按目录扫描 audit/*.jsonl，
+# 不受影响。
+
+def record_parse_input_audit(
+    *,
+    run_id: str,
+    trigger_reason: str,      # "initial_parse" | "market_category_clarification_parse"
+                               # | "attribute_clarification_response_parse"
+    outcome: str,              # "resolved" | "needs_clarification"
+    raw_user_input: str,       # 不截断——这是标注时唯一的判断依据，截断会
+                               #   直接损害审计价值，与 llm_raw_output 从不
+                               #   截断是同一考量
+    llm_raw_output: str,       # 不截断
+    parsed_summary: dict,      # outcome=="resolved" 时：{target_markets,
+                               #   product_category, mentioned_attributes,
+                               #   sales_mode, sales_scale,
+                               #   unmapped_user_context,
+                               #   newly_declined_attributes}
+                               # outcome=="needs_clarification" 时：
+                               #   {market_codes_raw, category_canonical_raw,
+                               #   missing, reasons}
+                               # 两种结构不统一shape，因为两种场景下"值得
+                               #   标注者核对什么"根本不同
+    attribute_clarification_round: int | None = None,
+    round_tag: str | None = None,
+    run_dir: str | Path | None = None,
+) -> None:
+    """
+    node_parse_input() 的唯一审计入口，两个调用点（成功分支 / 缺市场品类
+    需要澄清分支）共用本函数，用 outcome 字段区分，不拆成两个函数——两者
+    共享同一套"这次解析准不准"的评估问题，只是产出结构不同，不满足
+    record_deep_dive_audit() 那种"字段结构完全不同该拆分"的判定标准。
+
+    容错/双写位置设计与 record_relevance_audit() 完全对齐，不重复展开。
+    """
+    try:
+        AUDIT_DIR.mkdir(exist_ok=True)
+        record = {
+            "run_id": run_id,
+            "round": round_tag if round_tag is not None else get_audit_round(),
+            "call_tag": "parse_input_extraction",
+            "trigger_reason": trigger_reason,
+            "outcome": outcome,
+            "regulation_id": None,   # ← 恒为None：本记录不以单条法规为中心，
+                                     #   与 label_audit.py 现有"regulation_id
+                                     #   为空的记录各自单独成组"逻辑天然兼容，
+                                     #   不需要改动分组代码
+            "attribute_clarification_round": attribute_clarification_round,
+            "raw_user_input": raw_user_input,
+            "llm_raw_output": llm_raw_output,
+            "parsed_summary": parsed_summary,
+            "timestamp": datetime.now().isoformat(),
+        }
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+
+        out_path = AUDIT_DIR / f"{run_id}.jsonl"
+        with open(out_path, "a", encoding="utf-8") as f:
+            f.write(line)
+
+        resolved_run_dir = run_dir if run_dir is not None else os.getenv("REGPILOT_RUN_DIR")
+        if resolved_run_dir:
+            run_dir_path = Path(resolved_run_dir)
+            run_dir_path.mkdir(parents=True, exist_ok=True)
+            copy_path = run_dir_path / "audit.jsonl"
+            with open(copy_path, "a", encoding="utf-8") as f:
+                f.write(line)
+    except Exception as e:
+        print(f"   ⚠️ parse_input审计记录写入失败（不影响主流程）：{e}")

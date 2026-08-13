@@ -8,7 +8,7 @@ scripts/validate_config.py
 才发现（参考 REACH 曾从最终报告静默消失的debug经历——根因是 seed 覆盖判断的
 一个边界条件，但如果当初有一层"配置完整性校验"，能提前拦住的疏漏其实不止那一种）。
 
-覆盖的4类检查（对应 SCHEMA_REFERENCE.md 第4节"跨字段依赖"表）：
+覆盖的检查（对应 SCHEMA_REFERENCE.md 第4节"跨字段依赖"表）：
     1. regulation/universal_requirement 条目缺失 id
        → search_query→regulation_id 映射链路会静默失效，不报错但身份标签体系整体失效
     2. status=disputed 但缺少 notes 说明
@@ -17,6 +17,13 @@ scripts/validate_config.py
        → 轨道A双轨检索逻辑（官方目录页确认）不会被触发，退化为无限重试注定0结果的全文搜索
     4. PRODUCT_KEYWORDS 的 key 未在 CATEGORY_REGISTRY 注册
        → 不是错误，但会静默退化为子串包含匹配兜底，值得提醒对齐
+    5. applies_when 引用的属性必须在 PRODUCT_ATTRIBUTE_SCHEMA 中注册
+       → 拼写保护，硬错误
+    6. CATEGORY_DEFAULT_ATTRIBUTES 的属性名/枚举值合法性
+    7. disputed_threshold.attribute 必须已注册且 type=numeric（2026-08新增）
+       → 否则 node_attribute_gateway 的三态判断无法读到正确的数值属性
+    8. disputed_threshold.boundaries 长度必须等于 segments 长度减1（2026-08新增）
+       → 长度不匹配会导致区间遍历越界或漏判某个分段
 
 已有校验、本脚本不重复实现：
     known_url_anchors 在 CROSS_MARKET 和某市场 regulations 中重复定义同一 id
@@ -176,6 +183,40 @@ def validate_markets_config() -> list[str]:
                     f"不在允许的枚举范围 {values_enum} 内"
                 )
 
+    # ── 检查7：disputed_threshold.attribute 必须已注册且 type=numeric ──
+    # ── 检查8：disputed_threshold.boundaries 长度必须等于 segments 长度减1 ──
+    for market_key, market_data in all_config.items():
+        if market_key in _NON_MARKET_TOP_KEYS or not isinstance(market_data, dict):
+            continue
+        for reg in market_data.get("regulations", []):
+            dt = reg.get("disputed_threshold")
+            if not dt:
+                continue
+            name = reg.get("name", "<unnamed>")
+            attr = dt.get("attribute")
+            if attr not in registered_attrs:
+                issues.append(
+                    f"[{market_key}] 「{name}」disputed_threshold.attribute 引用了"
+                    f"未注册属性「{attr}」，请先在 PRODUCT_ATTRIBUTE_SCHEMA 登记"
+                )
+            elif attr_schema.get(attr, {}).get("type") != "numeric":
+                issues.append(
+                    f"[{market_key}] 「{name}」disputed_threshold.attribute「{attr}」"
+                    f"在 PRODUCT_ATTRIBUTE_SCHEMA 中未标注 type: numeric"
+                )
+            # 检查8：boundaries 长度必须等于 segments 长度减1
+            # （N个分段之间恰好有N-1个分界点，与 node_attribute_gateway.py
+            # 三态判断的区间遍历逻辑强绑定，长度不匹配会导致该逻辑越界
+            # 或漏判某个区间，必须在开发期拦住，不能留到运行期才暴露）
+            boundaries = dt.get("boundaries") or []
+            segments = dt.get("segments") or []
+            if len(boundaries) != len(segments) - 1:
+                issues.append(
+                    f"[{market_key}] 「{name}」disputed_threshold.boundaries 长度"
+                    f"（{len(boundaries)}）与 segments 长度（{len(segments)}）不匹配，"
+                    f"应满足 boundaries长度 = segments长度 - 1"
+                )
+
     # ── 复用已有校验：known_url_anchors 跨market重复定义同一id ──
     # get_known_url_anchors() 内部本身就会读取整份 markets.yaml 并在冲突时抛
     # ValueError，这里只是把它接入统一的"issues列表"返回形态，不重新实现判断逻辑。
@@ -206,13 +247,23 @@ def get_reserved_attribute_warnings() -> list[str]:
         items = market_data.get("regulations", []) + market_data.get("universal_requirements", [])
         for reg in items:
             condition = reg.get("applies_when")
-            if not condition:
-                continue
-            hit = reserved_attrs & set(_collect_applies_when_attrs(condition))
-            if hit:
+            if condition:
+                hit = reserved_attrs & set(_collect_applies_when_attrs(condition))
+                if hit:
+                    warnings.append(
+                        f"[{market_key}] 「{reg.get('name', '<unnamed>')}」applies_when 引用了 "
+                        f"reserved 状态属性 {hit}，该属性尚无品类默认值配置，实际运行时永远不会判定为true"
+                    )
+            # 镜像上面 applies_when 的检查逻辑：disputed_threshold.attribute
+            # 引用 reserved 属性时，product_attributes 里同样大概率取不到
+            # 这个key，三态判断会持续落在"unconfirmed"分支，永远无法被
+            # 数值判定确认/排除——同样只是提醒，不计入 issues。
+            dt = reg.get("disputed_threshold")
+            if dt and dt.get("attribute") in reserved_attrs:
                 warnings.append(
-                    f"[{market_key}] 「{reg.get('name', '<unnamed>')}」applies_when 引用了 "
-                    f"reserved 状态属性 {hit}，该属性尚无品类默认值配置，实际运行时永远不会判定为true"
+                    f"[{market_key}] 「{reg.get('name', '<unnamed>')}」disputed_threshold.attribute "
+                    f"引用了 reserved 状态属性「{dt.get('attribute')}」，该属性尚无品类默认值配置，"
+                    f"实际运行时该法规的阈值判断会永远停留在 unconfirmed"
                 )
     return warnings
 
